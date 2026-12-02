@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { NhlSkaterProjection, NhlMarket } from '../../types/nhl';
 import { NhlRowEval, marketOf } from '../../lib/nhl_board';
+import { formatContextImpactPct } from '../../lib/nhl_context_priors';
 import { NHL_CONFIG } from '../../model/nhl_engine';
 import { jointPair, fairAmerican } from '../../model/sampler';
 import { simulateNhlTeam } from '../../model/gamesim';
@@ -156,7 +157,7 @@ export const NhlPlayerDrawer: React.FC<Props> = ({ projection, market, line, eva
               <div key={idx} className="flex items-center justify-between bg-[#121927] px-2.5 py-1.5 rounded border border-[#222d3e]">
                 <span className="text-white text-xs">{ca.label}</span>
                 <span className={`font-bold font-mono text-xs ${ca.impactPct >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                  {ca.impactPct > 0 ? '+' : ''}{Math.round(ca.impactPct * 100)}%
+                  {formatContextImpactPct(ca.impactPct)}
                 </span>
               </div>
             ))}

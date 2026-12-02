@@ -134,3 +134,50 @@ test('grades: real final receptions from nflverse, only for final games', () => 
   const wk7 = buildNflGrades(files, 2026, 7);
   assert.equal(wk7.finalTeams.length, 0);
 });
+
+import { isSyntheticWeekCodeMatchup, resolveNflSnapshotOpp, sanitizeNflSnapshots } from '../lib/nflverse.ts';
+import { calculateNflSnapshotFromInputs } from '../data/nfl_seed.ts';
+
+test('nfl matchups: buildNflGames uses real IDs and sanitizeNflSnapshots strips invented week-code strings', () => {
+  const { slate } = ctxFor(7);
+  assert.ok(slate.games.length > 0);
+  for (const g of slate.games) {
+    assert.equal(isSyntheticWeekCodeMatchup(g.id), false, `Unexpected synthetic game ID: ${g.id}`);
+  }
+
+  const realSeaGame = slate.games.find(g => g.home === 'SEA' || g.away === 'SEA');
+  assert.ok(realSeaGame);
+
+  const dirty = [
+    { team: 'SEA', season: 2026, week: 7, gameKey: '2026-7-SEA@LV', opp: '2026-7-SEA@LV' },
+    { team: 'BYE_OR_UNK', season: 2026, week: 7, gameKey: '2026-10-CAR@NO', opp: '2026-10-CAR@NO' }
+  ];
+  const cleaned = sanitizeNflSnapshots(dirty, slate.games);
+  assert.equal(cleaned[0].gameKey, realSeaGame!.id);
+  assert.equal(cleaned[0].opp, realSeaGame!.home === 'SEA' ? realSeaGame!.away : realSeaGame!.home);
+  assert.equal(cleaned[1].gameKey, '');
+  assert.equal(cleaned[1].opp, 'TBD');
+  assert.equal(resolveNflSnapshotOpp(dirty[1]), 'TBD');
+});
+
+test('nfl form: buildNflReceiverStats populates recentReceptions newest-first (<=10 played weeks < W) and snapshots copy it', () => {
+  const wk7 = buildNflSlate(files, { season: 2026, week: 7, now: NOW });
+  const jsn = wk7.receivers['SEA'].find(p => p.name.includes('Smith-Njigba'))!;
+  assert.ok(Array.isArray(jsn.recentReceptions), 'recentReceptions should be populated');
+  assert.equal(jsn.recentReceptions!.length, jsn.games);
+  assert.ok(jsn.recentReceptions!.length > 0 && jsn.recentReceptions!.length <= 10);
+  // Week 6 actual receptions was 12 (from grades test) -> newest-first means index 0 is Week 6 = 12
+  assert.equal(jsn.recentReceptions![0], 12);
+
+  // Earlier week (week 3) must contain fewer logs (strictly weeks < 3)
+  const wk3Jsn = buildNflSlate(files, { season: 2026, week: 3, now: NOW }).receivers['SEA'].find(p => p.name.includes('Smith-Njigba'))!;
+  assert.ok(Array.isArray(wk3Jsn.recentReceptions));
+  assert.equal(wk3Jsn.recentReceptions!.length, wk3Jsn.games);
+  assert.ok(wk3Jsn.recentReceptions!.length < jsn.recentReceptions!.length);
+
+  const seaGame = wk7.games.find(g => g.home === 'SEA' || g.away === 'SEA')!;
+  const snap = calculateNflSnapshotFromInputs(jsn, seaGame, 5.5, '-115', '-115', 'REAL', 'ACTIVE');
+  assert.deepEqual(snap.recentReceptions, jsn.recentReceptions);
+});
+
+

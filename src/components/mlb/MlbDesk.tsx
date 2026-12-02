@@ -6,7 +6,9 @@ import { ArrowDown, ArrowUp, Search, X } from 'lucide-react';
 import { mlbNotStarted } from '../../lib/mlb_card';
 import { MlbBatterCard } from './MlbBatterCard';
 import { MlbPlayerSheet } from './MlbPlayerSheet';
-import { getMlbPickOfTheDay } from '../../lib/pick_of_the_day';
+import { getMlbPickOfTheDay, hasOddsImport } from '../../lib/pick_of_the_day';
+import { BettableConfig, getPotdGateConfig } from '../../lib/bettable';
+import { getTodayIsoDate } from '../../lib/dates';
 import { PickOfTheDayCard } from '../common/PickOfTheDayCard';
 import { TodaysPlaysSection, DeskPlayItem } from '../common/TodaysPlaysSection';
 import { CardRow } from '../../lib/card_core';
@@ -28,6 +30,7 @@ interface MlbDeskProps {
   onOpenScreenshotUpload: () => void;
   onLogBet?: (draft: { sport: 'mlb'; player: string; team?: string; opp?: string; market: string; side: 'OVER' | 'UNDER'; line: number; odds: number }) => void;
   cardRows?: CardRow[];
+  bet?: BettableConfig;
   onAddToTicket?: (play: DeskPlayItem) => void;
   onTriggerGrade?: () => Promise<void> | void;
 }
@@ -45,6 +48,7 @@ export const MlbDesk: React.FC<MlbDeskProps> = ({
   onOpenScreenshotUpload,
   onLogBet,
   cardRows,
+  bet,
   onAddToTicket,
   onTriggerGrade
 }) => {
@@ -89,10 +93,12 @@ export const MlbDesk: React.FC<MlbDeskProps> = ({
   const playCount = allRows.filter(r => r.gate.call === 'PLAY').length;
   const passCount = allRows.filter(r => r.gate.call === 'PASS').length;
 
-  // Pick of the Day: Highest EV bettable batter with PLAY status (stable per date)
+  // Pick of the Day (Rule B): EV-ranked among Form >=70%, Model >=60% gated batters with PLAY status
+  const mlbToday = getTodayIsoDate();
+  const potdCfg = getPotdGateConfig(bet);
   const pickOfTheDay = React.useMemo(() => {
-    return getMlbPickOfTheDay(allRows, new Date().toISOString().split('T')[0]);
-  }, [allRows]);
+    return getMlbPickOfTheDay(allRows, mlbToday, bet);
+  }, [allRows, mlbToday, bet]);
 
   // Today's Plays for the desk and parlay groups
   const todaysPlays: DeskPlayItem[] = React.useMemo(() => {
@@ -260,7 +266,15 @@ export const MlbDesk: React.FC<MlbDeskProps> = ({
       </div>
 
       {/* Pick of the Day (MLB 0.5-Hits) */}
-      <PickOfTheDayCard pick={pickOfTheDay} sportLabel="MLB 0.5-Hits" />
+      <PickOfTheDayCard
+        pick={pickOfTheDay}
+        sportLabel="MLB 0.5-Hits"
+        hasImportedOdds={hasOddsImport('mlb', mlbToday) || todaysPlays.some(p => p.hasMarket !== false && p.odds != null)}
+        formFloor={potdCfg.formFloor}
+        modelFloorPct={potdCfg.modelFloorPct}
+        requireForm={potdCfg.requireForm}
+        requireModelFloor={potdCfg.requireModelFloor}
+      />
 
       {/* Today's Plays */}
       <TodaysPlaysSection

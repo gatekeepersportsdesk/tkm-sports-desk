@@ -1,7 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { OddsSport, ParsedPosted, Plan, PostedLine, parsePostedText } from '../../lib/odds_ingest';
 import { recordOddsImport } from '../../lib/pick_of_the_day';
-import { getDailyPickerSnapshot } from '../../lib/picker_grading';
 
 interface Props {
   sport: OddsSport;
@@ -34,23 +33,16 @@ export const OddsImportPanel: React.FC<Props> = ({ sport, label, date, buildPlan
   const apply = () => {
     if (!plan || !plan.matched) return;
     const targetDate = date || new Date().toISOString().slice(0, 10);
-    const existingSnap = getDailyPickerSnapshot(sport, targetDate);
-    if (existingSnap && existingSnap.plays.length > 0 && !replace) {
-      if (!confirm(`An official card and picker snapshot for ${label} (${targetDate}) already exists. Overwrite with this new odds import?`)) {
-        return;
-      }
-    } else if (replace && !confirm(`Replace ALL ${label} odds currently on the board (${existing} entries) with this import?`)) {
-      return;
-    }
     const r = onApply(plan, replace);
-    const m = { at: Date.now(), rows: plan.matched, books: plan.byBook, date: targetDate };
+    const at = Date.now();
+    const m = { at, rows: plan.matched, books: plan.byBook, date: targetDate };
     setMeta(m);
     try { localStorage.setItem(KEY(sport), JSON.stringify(m)); } catch { /* ignore */ }
-    recordOddsImport(sport, targetDate, plan.matched, m.at);
+    recordOddsImport(sport, targetDate, plan.matched, at);
     window.dispatchEvent(new CustomEvent('gatekeep_odds_imported', {
-      detail: { sport, date: targetDate, rows: plan.matched, at: m.at, forceOverwrite: true }
+      detail: { sport, date: targetDate, rows: plan.matched, at, forceOverwrite: true }
     }));
-    setMsg(r);
+    setMsg(r || `Applied ${plan.matched} line(s) (${existing} prior entries ${replace ? 'replaced' : 'kept'}).`);
   };
   const pathHint = (
     <p className="text-[11px] font-mono text-slate-400 mb-2">Primary: load JSON from <span className="text-sky-300">scripts/odds</span> (Bet99 / Bet365), e.g. odds_{sport}_YYYY-MM-DD.json. Fallback: screenshot OCR.</p>

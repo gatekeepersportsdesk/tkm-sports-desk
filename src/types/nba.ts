@@ -139,6 +139,7 @@ export interface NbaBoxLine {
   date: string;
   playerId: number;
   name?: string;
+  team?: string;
   minutes: number;
   dnp: boolean;
   actual: NbaCounts;

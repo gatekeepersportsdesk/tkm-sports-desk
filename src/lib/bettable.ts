@@ -23,11 +23,49 @@ export interface BettableConfig {
     nbaMinutes: number; nbaTpmMu: number; nbaStlMu: number; nbaBlkMu: number;
     nhlSogMu: number; nhlPtsMu: number; nflRecMu: number; mlbAtBats: number;
   };
+  /** Pick of the Day minimum L5 and L10 form hit rate (%) — default 70 (both required) */
+  potdFormFloor?: number;
+  /** Pick of the Day minimum model win probability (%) — default 60 */
+  potdModelFloor?: number;
+  /** Require BOTH L5 and L10 form >= potdFormFloor (and disqualify missing logs) — default true */
+  potdRequireForm?: boolean;
+  /** Require modelProb >= potdModelFloor / 100 — default true */
+  potdRequireModelFloor?: boolean;
 }
 export const DEFAULT_BETTABLE: BettableConfig = {
   bettableOnly: true, maxJuice: 175, rankBy: 'ev',
-  floors: { nbaMinutes: 12, nbaTpmMu: 0.4, nbaStlMu: 0.4, nbaBlkMu: 0.4, nhlSogMu: 1.0, nhlPtsMu: 0.2, nflRecMu: 1.0, mlbAtBats: 2 }
+  floors: { nbaMinutes: 12, nbaTpmMu: 0.4, nbaStlMu: 0.4, nbaBlkMu: 0.4, nhlSogMu: 1.0, nhlPtsMu: 0.2, nflRecMu: 1.0, mlbAtBats: 2 },
+  potdFormFloor: 70,
+  potdModelFloor: 60,
+  potdRequireForm: true,
+  potdRequireModelFloor: true
 };
+
+export interface PotdGateConfig {
+  formFloor: number;
+  modelFloorPct: number;
+  modelFloor: number;
+  requireForm: boolean;
+  requireModelFloor: boolean;
+}
+
+export function getPotdGateConfig(cfg?: BettableConfig): PotdGateConfig {
+  const formFloor = typeof cfg?.potdFormFloor === 'number' && Number.isFinite(cfg.potdFormFloor)
+    ? Math.max(0, Math.min(100, cfg.potdFormFloor))
+    : 70;
+  const modelFloorPct = typeof cfg?.potdModelFloor === 'number' && Number.isFinite(cfg.potdModelFloor)
+    ? Math.max(0, Math.min(100, cfg.potdModelFloor))
+    : 60;
+  const requireForm = cfg?.potdRequireForm !== false;
+  const requireModelFloor = cfg?.potdRequireModelFloor !== false;
+  return {
+    formFloor,
+    modelFloorPct,
+    modelFloor: modelFloorPct / 100,
+    requireForm,
+    requireModelFloor
+  };
+}
 export const FLOOR_META: { key: keyof BettableConfig['floors']; label: string; help: string; step: number }[] = [
   { key: 'nbaMinutes', label: 'NBA minimum projected minutes', help: 'all NBA markets', step: 1 },
   { key: 'nbaTpmMu', label: 'NBA 3PM minimum expected makes', help: '0.4 ≈ 1.1 attempts/game', step: 0.05 },

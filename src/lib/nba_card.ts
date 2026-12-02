@@ -12,6 +12,7 @@
  */
 import { NbaMarket, NBA_MARKETS, NbaPlayerProjection, NbaPlayerSnapshot, NbaPrediction, NbaBoxLine, NbaLedgerRow, NBA_MARKET_UNIT } from '../types/nba';
 import { NbaGame } from './nba_data';
+import { extractFormLock } from './form_gates';
 import {
   LABELS,
   CardFilter,
@@ -56,12 +57,18 @@ export function captureDailyCard(
       const probs = mp.probs[mp.defaultLine];
       if (!probs) continue;
       const pOver = probs.p_over / Math.max(1e-9, 1 - probs.p_push);
+      const lean: 'OVER' | 'UNDER' = pOver >= 0.5 ? 'OVER' : 'UNDER';
+      const logsNewestFirst = (p.recentLogs && p.recentLogs.length > 0)
+        ? p.recentLogs.map(g => g.counts[m]).reverse()
+        : [];
+      const formAtLock = extractFormLock(logsNewestFirst, mp.defaultLine, lean);
       out.push({
         id, date, capturedAt: now, gameId: p.gameId, market: m, playerId: p.playerId, name: p.name, team: p.team, opp: p.opp,
-        mu: mp.mu, r: mp.r, line: mp.defaultLine, lean: pOver >= 0.5 ? 'OVER' : 'UNDER', pOver,
+        mu: mp.mu, r: mp.r, line: mp.defaultLine, lean, pOver,
         pm: mp.pm, rate: mp.rate, oppF: mp.oppFactor, absF: mp.absFactor, lvl: mp.level,
         avg: snap && snap.gp > 0 ? snap.cum[m] / snap.gp : null,
-        inputs: p.inputsSource, avail: p.availability, result: null, actual: null, minutes: null, err: null
+        inputs: p.inputsSource, avail: p.availability, result: null, actual: null, minutes: null, err: null,
+        ...(formAtLock ? { formAtLock } : {})
       });
     }
   }

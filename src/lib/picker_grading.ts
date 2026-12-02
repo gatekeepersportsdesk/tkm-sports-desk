@@ -17,6 +17,11 @@ import { PlayItem } from '../components/common/TodaysPlaysSection';
 import { CardRow } from './card_core';
 import { PickOfTheDay } from './pick_of_the_day';
 import { americanToDecimal } from './odds';
+import { getTodayIsoDate } from './dates';
+import { isSyntheticWeekCodeMatchup, normalizeNflTeam } from './nflverse';
+import { normalizeNhlTeam, isNhlGameFinalState, isNhlGameVoidedState } from './nhl_data';
+import { PlayerCardForm } from './player_card_form';
+import { evaluatePlayFormGate } from './form_gates';
 
 export interface GradedPickerPlay {
   id: string | number;
@@ -38,7 +43,17 @@ export interface GradedPickerPlay {
   matchup?: string;
   result: 'HIT' | 'MISS' | 'PUSH' | 'VOID' | null;
   actual: number | null;
+  /** Frozen pre-game AT-LOCK form metrics (never overwritten after grading) */
+  formL5Pct?: number | null;
+  formL10Pct?: number | null;
+  formL5Games?: number;
+  formL10Games?: number;
+  formL5Avg?: number | null;
+  formL10Avg?: number | null;
+  gateReason?: string | null;
 }
+
+export const POTD_SNAPSHOT_VERSION = 'potd_v3_both70';
 
 export interface DailyPickerSnapshot {
   sport: string;
@@ -46,6 +61,7 @@ export interface DailyPickerSnapshot {
   timestamp: number;
   safeThreshold: number;
   seeded?: boolean;
+  potdVersion?: string;
   plays: GradedPickerPlay[];
 }
 
@@ -93,11 +109,83 @@ const SEED_GBG_KEY = 'gatekeep_picker_seed_gbg_v1';
 
 export function normalizePlayerName(name: string): string {
   return (name || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/ø/gi, 'o')
+    .replace(/æ/gi, 'ae')
+    .replace(/ł/gi, 'l')
     .toLowerCase()
     .replace(/[.'’\-]/g, '')
     .replace(/\s+(jr|sr|iii|ii|iv|v)$/, '')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+export function addDaysIso(dateIso: string, deltaDays: number): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateIso || '').trim());
+  if (!m) return dateIso;
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + deltaDays));
+  const y = d.getUTCFullYear();
+  const mo = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const da = String(d.getUTCDate()).padStart(2, '0');
+  return `${y}-${mo}-${da}`;
+}
+
+export function dayDiffIso(dateA: string, dateB: string): number {
+  const parse = (s: string) => {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(s || '').trim());
+    return m ? Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : NaN;
+  };
+  const a = parse(dateA);
+  const b = parse(dateB);
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return 9999;
+  return Math.round((a - b) / 86400000);
+}
+
+const NBA_TEAM_ALIASES: Record<string, string> = {
+  SA: 'SAS',
+  NY: 'NYK',
+  GS: 'GSW',
+  NO: 'NOP',
+  UTAH: 'UTA',
+  WSH: 'WAS',
+  PHO: 'PHX',
+  BRK: 'BKN',
+  NJN: 'BKN',
+};
+
+export function normalizeTeamForSport(sport: string, team?: string | null): string {
+  const raw = String(team || '').toUpperCase().trim();
+  if (!raw || raw === 'TBD' || raw === 'UNKNOWN' || raw === 'N/A' || raw === '-') return '';
+  if (sport === 'nhl') return normalizeNhlTeam(raw);
+  if (sport === 'nfl') return normalizeNflTeam(raw);
+  if (sport === 'nba') return NBA_TEAM_ALIASES[raw] || raw;
+  return raw;
+}
+
+export function canonicalMatchupKey(
+  sport: string,
+  team?: string | null,
+  opp?: string | null,
+  matchupStr?: string | null
+): string {
+  let t1 = normalizeTeamForSport(sport, team);
+  let t2 = normalizeTeamForSport(sport, opp);
+  if ((!t1 || !t2) && matchupStr) {
+    const cleaned = String(matchupStr)
+      .replace(/\s+(vs\.?|@|at)\s+/gi, '|')
+      .replace(/[-/]/g, '|');
+    const parts = cleaned
+      .split('|')
+      .map(part => normalizeTeamForSport(sport, part.replace(/[^A-Za-z]/g, '')))
+      .filter(Boolean);
+    if (parts.length >= 2) {
+      t1 = t1 || parts[0];
+      t2 = t2 || (parts[1] !== t1 ? parts[1] : parts[0]);
+    }
+  }
+  if (!t1 || !t2 || t1 === t2) return '';
+  return [t1, t2].sort().join('|');
 }
 
 export function normalizeMarketKey(m: string): string {
@@ -115,24 +203,87 @@ export function normalizeMarketKey(m: string): string {
   return s;
 }
 
+export interface BucketGateContext {
+  form?: PlayerCardForm | null;
+  mu?: number | null;
+  line?: number | null;
+  side?: 'OVER' | 'UNDER' | 'over' | 'under' | string;
+  /** When true (or when `form` is provided), enforce form >=70%, L5 >=60%, and soft-mu checks */
+  enforceForm?: boolean;
+  formFloor?: number;
+  minL5Floor?: number;
+}
+
+export interface ClassifiedBucketResult {
+  isEdge: boolean;
+  isSafe: boolean;
+  isAvoid: boolean;
+  gateReason: string | null;
+  bothStrong: boolean;
+}
+
 /**
- * Exclusive bucket assignment:
- *  1. EDGE if valid odds + valid edge + edge > 0 + prob >= 0.55
- *  2. else SAFE if valid odds + valid edge + prob >= safeThreshold
- *  3. else AVOID
+ * Exclusive bucket assignment with tight Form + Model + μ gates:
+ *  1. When form context is present/enforced: must pass form >=70% (L5 or L10), L5 >=60%, logs required, and no soft/wrong-side μ.
+ *  2. EDGE if valid odds + valid edge + edge > 0 + prob >= 0.60
+ *  3. else SAFE if valid odds + valid edge + prob >= safeThreshold
+ *  4. else AVOID
  */
+export function classifyPickerBucketWithReason(
+  prob: number,
+  edge: number | null | undefined,
+  hasOdds: boolean,
+  safeThreshold = 0.58,
+  gateCtx?: BucketGateContext
+): ClassifiedBucketResult {
+  const validEdge = edge != null && Number.isFinite(edge) && Math.abs(edge) <= 50;
+  const pricedValid = hasOdds && validEdge;
+
+  if (!hasOdds) {
+    return { isEdge: false, isSafe: false, isAvoid: true, gateReason: 'No odds', bothStrong: false };
+  }
+  if (!validEdge) {
+    return { isEdge: false, isSafe: false, isAvoid: true, gateReason: 'Invalid edge', bothStrong: false };
+  }
+
+  let bothStrong = false;
+  if (gateCtx && (gateCtx.enforceForm || gateCtx.form !== undefined || gateCtx.mu != null)) {
+    const enforceForm = gateCtx.enforceForm ?? (gateCtx.form !== undefined);
+    const gate = evaluatePlayFormGate({
+      form: gateCtx.form,
+      mu: gateCtx.mu,
+      line: gateCtx.line ?? 0,
+      side: gateCtx.side ?? 'OVER',
+      formFloor: gateCtx.formFloor ?? 70,
+      minL5Floor: gateCtx.minL5Floor ?? 60,
+      enforceForm,
+      strictMu: false
+    });
+    bothStrong = gate.bothStrong;
+    if (!gate.passed) {
+      return { isEdge: false, isSafe: false, isAvoid: true, gateReason: gate.reason, bothStrong: false };
+    }
+  }
+
+  const isEdge = pricedValid && (edge as number) > 0 && prob >= 0.60;
+  const isSafe = !isEdge && pricedValid && prob >= safeThreshold;
+  const isAvoid = !isEdge && !isSafe;
+  const gateReason = isAvoid
+    ? (prob < safeThreshold && prob < 0.60 ? `Model < ${Math.round(Math.min(safeThreshold, 0.60) * 100)}%` : 'Below threshold')
+    : null;
+
+  return { isEdge, isSafe, isAvoid, gateReason, bothStrong };
+}
+
 export function classifyPickerBucket(
   prob: number,
   edge: number | null | undefined,
   hasOdds: boolean,
-  safeThreshold = 0.58
+  safeThreshold = 0.58,
+  gateCtx?: BucketGateContext
 ): { isEdge: boolean; isSafe: boolean; isAvoid: boolean } {
-  const validEdge = edge != null && Number.isFinite(edge) && Math.abs(edge) <= 50;
-  const pricedValid = hasOdds && validEdge;
-  const isEdge = pricedValid && (edge as number) > 0 && prob >= 0.55;
-  const isSafe = !isEdge && pricedValid && prob >= safeThreshold;
-  const isAvoid = !isEdge && !isSafe;
-  return { isEdge, isSafe, isAvoid };
+  const res = classifyPickerBucketWithReason(prob, edge, hasOdds, safeThreshold, gateCtx);
+  return { isEdge: res.isEdge, isSafe: res.isSafe, isAvoid: res.isAvoid };
 }
 
 /** Normalize a snapshot play in-place/copy so Edge & Safe are strictly mutually exclusive. */
@@ -215,10 +366,24 @@ export function getDailyPickerSnapshot(sport: string, date: string): DailyPicker
     const raw = getItem(`${PICKER_PREFIX}${sport}_${date}`);
     if (raw) {
       const parsed = JSON.parse(raw) as DailyPickerSnapshot;
+      if (sport === 'nfl' && parsed?.seeded) {
+        return null;
+      }
       if (parsed && Array.isArray(parsed.plays)) {
         return {
           ...parsed,
-          plays: parsed.plays.map(ensureExclusivePlay)
+          plays: parsed.plays.map(rawP => {
+            const p = ensureExclusivePlay(rawP);
+            if (sport !== 'nfl') return p;
+            const oppClean = isSyntheticWeekCodeMatchup(p.opp) ? 'TBD' : (p.opp || 'TBD');
+            const matchupClean = (!p.matchup || isSyntheticWeekCodeMatchup(p.matchup))
+              ? `${p.team} vs ${oppClean}`
+              : p.matchup;
+            if (oppClean !== p.opp || matchupClean !== p.matchup) {
+              return { ...p, opp: oppClean, matchup: matchupClean };
+            }
+            return p;
+          })
         };
       }
       return parsed;
@@ -236,14 +401,41 @@ export function freezePickerSnapshot(
   plays: PlayItem[],
   safeThreshold = 0.58,
   forceOverwrite = false,
-  potd?: PickOfTheDay | null
+  potd?: PickOfTheDay | null,
+  options?: { enforceForm?: boolean }
 ): DailyPickerSnapshot | null {
   if (!date) return null;
 
   const existing = getDailyPickerSnapshot(sport, date);
-  if (existing && existing.plays.length > 0 && !forceOverwrite) {
-    // Preserve frozen membership; only stamp `isPotd` if no play is stamped yet and `potd` matches
-    if (potd && !existing.plays.some(x => x.isPotd)) {
+  const isLiveTodayOrFuture = date >= getTodayIsoDate();
+  const isAllPending = existing ? existing.plays.every(x => x.result === null) : false;
+  const needsPotdUpgrade = Boolean(
+    existing && !existing.seeded && isLiveTodayOrFuture && existing.potdVersion !== POTD_SNAPSHOT_VERSION
+  );
+  const effectiveForceOverwrite = forceOverwrite || (needsPotdUpgrade && isAllPending && plays.length > 0);
+
+  if (existing && existing.plays.length > 0 && !effectiveForceOverwrite) {
+    // For live today/future unseeded snapshots, sync `isPotd` if rule upgraded or pending POTD changed (including clearing invalid crown when potd is null)
+    if (!existing.seeded && isLiveTodayOrFuture && (needsPotdUpgrade || isAllPending) && potd !== undefined) {
+      let stamped = false;
+      let changed = needsPotdUpgrade;
+      const updatedPlays = existing.plays.map(x => {
+        const shouldBePotd = potd !== null && !stamped && isMatchingPotd(x, potd);
+        if (shouldBePotd) stamped = true;
+        if (Boolean(x.isPotd) !== shouldBePotd) changed = true;
+        return Boolean(x.isPotd) === shouldBePotd ? x : { ...x, isPotd: shouldBePotd };
+      });
+      if (changed) {
+        const updatedSnap: DailyPickerSnapshot = {
+          ...existing,
+          potdVersion: POTD_SNAPSHOT_VERSION,
+          plays: updatedPlays
+        };
+        setItem(`${PICKER_PREFIX}${sport}_${date}`, JSON.stringify(updatedSnap));
+        return updatedSnap;
+      }
+    } else if (potd && !existing.plays.some(x => x.isPotd)) {
+      // Historical snapshot: preserve frozen membership; only stamp `isPotd` if no play is stamped yet and `potd` matches
       let stamped = false;
       const updatedPlays = existing.plays.map(x => {
         if (!stamped && isMatchingPotd(x, potd)) {
@@ -263,17 +455,39 @@ export function freezePickerSnapshot(
 
   if (plays.length === 0) return null;
 
+  const hasAnyForm = options?.enforceForm ?? plays.some(x => x.form !== undefined);
   let potdStamped = false;
   const gradedPlays: GradedPickerPlay[] = plays.map(p => {
     const prob = p.pLean ?? p.prob ?? 0.5;
     const hasOdds = (p.hasMarket !== false) && (p.hasOdds !== false) && p.odds != null;
-    const { isEdge, isSafe, isAvoid } = classifyPickerBucket(prob, p.edge, hasOdds, safeThreshold);
+    const { isEdge, isSafe, isAvoid, gateReason } = classifyPickerBucketWithReason(
+      prob,
+      p.edge,
+      hasOdds,
+      safeThreshold,
+      hasAnyForm || p.form !== undefined
+        ? {
+            form: p.form,
+            mu: p.modelMu,
+            line: p.line,
+            side: p.side,
+            enforceForm: hasAnyForm
+          }
+        : undefined
+    );
 
     const prev = existing?.plays.find(
       x => x.id === p.id || (x.player === p.player && x.market === p.market && x.side === p.side && x.line === p.line)
     );
-    const matchedPotd = !potdStamped && (Boolean(p.isPotd) || isMatchingPotd(p, potd));
+    const matchedPotd = !potdStamped && (potd !== undefined ? isMatchingPotd(p, potd) : Boolean(p.isPotd));
     if (matchedPotd) potdStamped = true;
+
+    const l5Games = p.form?.l5?.games ?? prev?.formL5Games;
+    const l10Games = p.form?.l10?.games ?? prev?.formL10Games;
+    const formL5Pct = p.form?.l5?.games ? p.form.l5.hitRatePct : (prev?.formL5Pct ?? null);
+    const formL10Pct = p.form?.l10?.games ? p.form.l10.hitRatePct : (prev?.formL10Pct ?? null);
+    const formL5Avg = p.form?.l5?.games ? p.form.l5.avgStat : (prev?.formL5Avg ?? null);
+    const formL10Avg = p.form?.l10?.games ? p.form.l10.avgStat : (prev?.formL10Avg ?? null);
 
     return {
       id: p.id,
@@ -290,10 +504,17 @@ export function freezePickerSnapshot(
       isEdge,
       isSafe,
       isAvoid,
-      isPotd: matchedPotd || prev?.isPotd || false,
+      isPotd: potd !== undefined ? matchedPotd : (matchedPotd || prev?.isPotd || false),
       modelMu: p.modelMu ?? prev?.modelMu,
       result: prev?.result ?? null,
-      actual: prev?.actual ?? null
+      actual: prev?.actual ?? null,
+      ...(l5Games !== undefined ? { formL5Games: l5Games } : {}),
+      ...(l10Games !== undefined ? { formL10Games: l10Games } : {}),
+      ...(formL5Pct !== undefined ? { formL5Pct } : {}),
+      ...(formL10Pct !== undefined ? { formL10Pct } : {}),
+      ...(formL5Avg !== undefined ? { formL5Avg } : {}),
+      ...(formL10Avg !== undefined ? { formL10Avg } : {}),
+      ...(gateReason ? { gateReason } : {})
     };
   });
 
@@ -302,6 +523,7 @@ export function freezePickerSnapshot(
     date,
     timestamp: Date.now(),
     safeThreshold,
+    potdVersion: POTD_SNAPSHOT_VERSION,
     plays: gradedPlays
   };
 
@@ -674,6 +896,9 @@ export function gradePickerWithCardRows(sport: string, cardRows: CardRow[]): num
       } catch { /* ignore */ }
     }
   }
+  if (typeof window !== 'undefined' && totalGraded > 0) {
+    window.dispatchEvent(new CustomEvent('gatekeep_picker_graded', { detail: { sport, count: totalGraded } }));
+  }
   return totalGraded;
 }
 
@@ -685,6 +910,7 @@ export function gradeNbaPickerWithBoxLines(
     date: string;
     playerId?: number;
     name?: string;
+    team?: string;
     minutes: number;
     dnp: boolean;
     actual: Record<string, number>;
@@ -701,6 +927,11 @@ export function gradeNbaPickerWithBoxLines(
 
     const dateLines = lines.filter(l => l.date === d);
     if (dateLines.length === 0) continue;
+
+    // Teams that have final box lines recorded for this date (scratched/omitted players on these teams are VOID)
+    const finalTeams = new Set(
+      dateLines.map(l => (l.team || '').toUpperCase().trim()).filter(Boolean)
+    );
 
     let modified = false;
     for (const play of snap.plays) {
@@ -723,6 +954,8 @@ export function gradeNbaPickerWithBoxLines(
         if (match.dnp || match.minutes === 0) {
           play.result = 'VOID';
           play.actual = 0;
+          totalGraded++;
+          modified = true;
         } else {
           const statKey =
             pMkt === 'threes' ? 'tpm' :
@@ -750,8 +983,14 @@ export function gradeNbaPickerWithBoxLines(
               play.result = 'MISS';
             }
             totalGraded++;
+            modified = true;
           }
         }
+      } else if (play.team && finalTeams.has(play.team.toUpperCase().trim())) {
+        // Player's team finished its game on this date and he was omitted from active box lines -> DNP/scratched -> VOID
+        play.result = 'VOID';
+        play.actual = 0;
+        totalGraded++;
         modified = true;
       }
     }
@@ -762,60 +1001,283 @@ export function gradeNbaPickerWithBoxLines(
       } catch { /* ignore */ }
     }
   }
+  if (typeof window !== 'undefined' && totalGraded > 0) {
+    window.dispatchEvent(new CustomEvent('gatekeep_picker_graded', { detail: { sport: 'nba', count: totalGraded } }));
+  }
   return totalGraded;
 }
 
 /**
  * Grades NHL picker plays directly from raw NHL API boxscore objects (supports both shots & points).
  */
-export function gradeNhlPickerWithRawBoxes(gamesMap: Record<string, any>, targetDate: string): number {
+function nhlAbbrevKey(rawName: string): string | null {
+  const norm = normalizePlayerName(rawName);
+  const parts = norm.split(' ').filter(Boolean);
+  if (parts.length < 2) return null;
+  return `${parts[0][0]}|${parts[parts.length - 1]}`;
+}
+
+export interface NhlScheduleCandidate {
+  gameId?: number | string;
+  id?: number | string;
+  awayTeam?: string | { abbrev?: string };
+  homeTeam?: string | { abbrev?: string };
+}
+
+export interface NhlResolvedScheduleResult {
+  resolvedGameIds: number[];
+  gameDateById: Record<string, string>;
+  dateSkewMatches: Array<{ snapshotDate: string; gameDate: string; gameId: number; matchup: string }>;
+  scheduleGamesOnDate: number;
+}
+
+/**
+ * Resolve NHL official gameIds for pending plays across [snapshotDate - 1, snapshotDate + 1]
+ * using canonical away/home team pairs rather than relying only on snapshotDate.
+ */
+export function resolveNhlScheduleGamesForPendingPlays(
+  pendingPlays: Pick<GradedPickerPlay, 'team' | 'opp' | 'matchup'>[],
+  schedulesByDate: Record<string, NhlScheduleCandidate[]>,
+  snapshotDate: string
+): NhlResolvedScheduleResult {
+  const offsets = [0, -1, 1];
+  const orderedDates = offsets.map(d => addDaysIso(snapshotDate, d));
+  const scheduleGamesOnDate = (schedulesByDate[snapshotDate] || []).length;
+
+  const gameByPairAndDate: Array<{ date: string; gameId: number; pairKey: string; away: string; home: string }> = [];
+  for (const d of orderedDates) {
+    for (const g of schedulesByDate[d] || []) {
+      const gid = Number(g.gameId ?? g.id);
+      if (!Number.isFinite(gid) || gid <= 0) continue;
+      const awayRaw = typeof g.awayTeam === 'string' ? g.awayTeam : g.awayTeam?.abbrev || '';
+      const homeRaw = typeof g.homeTeam === 'string' ? g.homeTeam : g.homeTeam?.abbrev || '';
+      const away = normalizeNhlTeam(awayRaw);
+      const home = normalizeNhlTeam(homeRaw);
+      const pairKey = away && home ? [away, home].sort().join('|') : '';
+      gameByPairAndDate.push({ date: d, gameId: gid, pairKey, away, home });
+    }
+  }
+
+  const resolvedSet = new Set<number>();
+  const gameDateById: Record<string, string> = {};
+  const skewSeen = new Set<string>();
+  const dateSkewMatches: Array<{ snapshotDate: string; gameDate: string; gameId: number; matchup: string }> = [];
+
+  for (const g of gameByPairAndDate) {
+    if (g.date === snapshotDate) {
+      resolvedSet.add(g.gameId);
+      gameDateById[String(g.gameId)] = g.date;
+    }
+  }
+
+  for (const play of pendingPlays) {
+    const playPair = canonicalMatchupKey('nhl', play.team, play.opp, play.matchup);
+    const playTeam = normalizeNhlTeam(play.team || '');
+
+    let match = playPair
+      ? gameByPairAndDate.find(g => g.pairKey === playPair)
+      : undefined;
+
+    if (!match && playTeam) {
+      // Without an opponent, prefer snapshotDate first, only use +/-1 if unique team match
+      match = gameByPairAndDate.find(g => g.date === snapshotDate && (g.away === playTeam || g.home === playTeam));
+      if (!match) {
+        const windowTeamHits = gameByPairAndDate.filter(g => g.away === playTeam || g.home === playTeam);
+        if (windowTeamHits.length === 1) match = windowTeamHits[0];
+      }
+    }
+
+    if (match) {
+      resolvedSet.add(match.gameId);
+      gameDateById[String(match.gameId)] = match.date;
+      if (match.date !== snapshotDate) {
+        const skewKey = `${snapshotDate}|${match.gameId}`;
+        if (!skewSeen.has(skewKey)) {
+          skewSeen.add(skewKey);
+          dateSkewMatches.push({
+            snapshotDate,
+            gameDate: match.date,
+            gameId: match.gameId,
+            matchup: `${match.away}@${match.home}`
+          });
+        }
+      }
+    }
+  }
+
+  return {
+    resolvedGameIds: Array.from(resolvedSet),
+    gameDateById,
+    dateSkewMatches,
+    scheduleGamesOnDate
+  };
+}
+
+export interface GradeNhlBoxesOptions {
+  gameDatesById?: Record<string, string>;
+  statsOut?: {
+    finalBoxes: number;
+    graded: number;
+    voided: number;
+    dateSkewGraded: number;
+  };
+}
+
+export function gradeNhlPickerWithRawBoxes(
+  gamesMap: Record<string, any>,
+  targetDate: string,
+  options?: GradeNhlBoxesOptions
+): number {
   if (!gamesMap || Object.keys(gamesMap).length === 0) return 0;
   const snap = getDailyPickerSnapshot('nhl', targetDate);
   if (!snap) return 0;
 
-  const finalPlayers = new Map<string, { sog: number; pts: number; toiSec: number }>();
-  for (const box of Object.values(gamesMap)) {
-    if (!box) continue;
-    const state = String(box.gameState || '').toUpperCase();
-    const isFinal = ['OFF', 'FINAL', '7', 'OVER'].includes(state);
-    if (!isFinal) continue;
+  type NhlBoxStat = { sog: number; pts: number; toiSec: number; team: string; pairKey: string; gameDate: string; gameId: string };
+  const byPairPlayer = new Map<string, NhlBoxStat>();
+  const finalPlayers = new Map<string, NhlBoxStat>();
+  const byPairTeamInitialLast = new Map<string, NhlBoxStat | 'AMBIGUOUS'>();
+  const byTeamInitialLast = new Map<string, NhlBoxStat | 'AMBIGUOUS'>();
+  const byInitialLast = new Map<string, NhlBoxStat | 'AMBIGUOUS'>();
+  const finalTeams = new Set<string>();
+  const voidTeams = new Set<string>();
+  const finalPairKeys = new Set<string>();
+  const voidPairKeys = new Set<string>();
+  let finalBoxes = 0;
 
-    const grps = [
-      ...(box.playerByGameStats?.awayTeam?.forwards || []),
-      ...(box.playerByGameStats?.awayTeam?.defense || []),
-      ...(box.playerByGameStats?.homeTeam?.forwards || []),
-      ...(box.playerByGameStats?.homeTeam?.defense || [])
+  const putUnique = (map: Map<string, NhlBoxStat | 'AMBIGUOUS'>, key: string | null, stat: NhlBoxStat) => {
+    if (!key) return;
+    if (!map.has(key)) map.set(key, stat);
+    else map.set(key, 'AMBIGUOUS');
+  };
+
+  for (const [mapKey, box] of Object.entries(gamesMap)) {
+    if (!box) continue;
+    const isVoided = isNhlGameVoidedState(box);
+    const isFinal = isNhlGameFinalState(box);
+
+    const awayTeam = normalizeNhlTeam(String(box.awayTeam?.abbrev || ''));
+    const homeTeam = normalizeNhlTeam(String(box.homeTeam?.abbrev || ''));
+    const pairKey = awayTeam && homeTeam ? [awayTeam, homeTeam].sort().join('|') : '';
+    const boxIdStr = String(box.id || mapKey || '');
+    const boxGameDate =
+      options?.gameDatesById?.[boxIdStr] ||
+      (typeof box.gameDate === 'string' ? box.gameDate.slice(0, 10) : '') ||
+      targetDate;
+
+    if (isVoided) {
+      if (awayTeam) voidTeams.add(awayTeam);
+      if (homeTeam) voidTeams.add(homeTeam);
+      if (pairKey) voidPairKeys.add(pairKey);
+      continue;
+    }
+    if (!isFinal) continue;
+    finalBoxes++;
+
+    if (awayTeam) finalTeams.add(awayTeam);
+    if (homeTeam) finalTeams.add(homeTeam);
+    if (pairKey) finalPairKeys.add(pairKey);
+
+    const sides: Array<{ team: string; list: any[] }> = [
+      {
+        team: awayTeam,
+        list: [
+          ...(box.playerByGameStats?.awayTeam?.forwards || []),
+          ...(box.playerByGameStats?.awayTeam?.defense || [])
+        ]
+      },
+      {
+        team: homeTeam,
+        list: [
+          ...(box.playerByGameStats?.homeTeam?.forwards || []),
+          ...(box.playerByGameStats?.homeTeam?.defense || [])
+        ]
+      }
     ];
 
-    for (const p of grps) {
-      if (!p) continue;
-      const rawName = String(p.name?.default || p.name || p.playerName || '');
-      const normName = normalizePlayerName(rawName);
-      const sog = Number(p.sog ?? p.shots ?? 0);
-      const pts = Number(p.points != null ? p.points : (Number(p.goals || 0) + Number(p.assists || 0)));
-      const toiStr = String(p.toi || '0:00');
-      const [m, s] = toiStr.split(':').map(Number);
-      const toiSec = (m || 0) * 60 + (s || 0);
+    for (const side of sides) {
+      for (const p of side.list) {
+        if (!p) continue;
+        const rawName = String(p.name?.default || p.name || p.playerName || '');
+        const normName = normalizePlayerName(rawName);
+        const sog = Number(p.sog ?? p.shots ?? 0);
+        const pts = Number(p.points != null ? p.points : (Number(p.goals || 0) + Number(p.assists || 0)));
+        const toiStr = String(p.toi || '0:00');
+        const [m, s] = toiStr.split(':').map(Number);
+        const toiSec = (m || 0) * 60 + (s || 0);
+        const stat: NhlBoxStat = { sog, pts, toiSec, team: side.team, pairKey, gameDate: boxGameDate, gameId: boxIdStr };
 
-      if (normName) finalPlayers.set(normName, { sog, pts, toiSec });
-      if (p.playerId) finalPlayers.set(String(p.playerId), { sog, pts, toiSec });
+        if (pairKey && normName) byPairPlayer.set(`${pairKey}|${normName}`, stat);
+        if (pairKey && p.playerId) byPairPlayer.set(`${pairKey}|${String(p.playerId)}`, stat);
+        if (normName) finalPlayers.set(normName, stat);
+        if (p.playerId) finalPlayers.set(String(p.playerId), stat);
+        const abbr = nhlAbbrevKey(rawName);
+        if (abbr) {
+          if (pairKey && side.team) putUnique(byPairTeamInitialLast, `${pairKey}|${side.team}|${abbr}`, stat);
+          if (side.team) putUnique(byTeamInitialLast, `${side.team}|${abbr}`, stat);
+          putUnique(byInitialLast, abbr, stat);
+        }
+      }
     }
   }
 
-  let graded = 0;
+  let updated = 0;
+  let gradedOnly = 0;
+  let voidedOnly = 0;
+  let dateSkewGraded = 0;
   let modified = false;
+
   for (const play of snap.plays) {
     if (play.result !== null) continue;
     const pName = normalizePlayerName(play.player);
     const mkt = normalizeMarketKey(play.market);
-
+    const playTeam = normalizeNhlTeam(play.team || '');
+    const playPair = canonicalMatchupKey('nhl', play.team, play.opp, play.matchup);
     const pidToken = String(play.id).split(/[:_]/)[0];
-    const match = finalPlayers.get(pName) || finalPlayers.get(pidToken);
-    if (!match) continue;
 
-    if (match.toiSec === 0) {
+    let match: NhlBoxStat | undefined;
+    if (playPair) {
+      match = byPairPlayer.get(`${playPair}|${pName}`) || byPairPlayer.get(`${playPair}|${pidToken}`);
+      if (!match) {
+        const abbr = nhlAbbrevKey(play.player);
+        if (abbr && playTeam) {
+          const hit = byPairTeamInitialLast.get(`${playPair}|${playTeam}|${abbr}`);
+          if (hit && hit !== 'AMBIGUOUS') match = hit;
+        }
+      }
+    } else {
+      match = finalPlayers.get(pName) || finalPlayers.get(pidToken);
+      if (!match) {
+        const abbr = nhlAbbrevKey(play.player);
+        if (abbr) {
+          const teamHit = playTeam ? byTeamInitialLast.get(`${playTeam}|${abbr}`) : undefined;
+          if (teamHit && teamHit !== 'AMBIGUOUS') {
+            match = teamHit;
+          } else if (!teamHit) {
+            const leagueHit = byInitialLast.get(abbr);
+            if (leagueHit && leagueHit !== 'AMBIGUOUS') match = leagueHit;
+          }
+        }
+      }
+    }
+
+    if (!match) {
+      const gameKnownFinalOrVoid = playPair
+        ? (finalPairKeys.has(playPair) || voidPairKeys.has(playPair))
+        : (playTeam && (finalTeams.has(playTeam) || voidTeams.has(playTeam)));
+      if (gameKnownFinalOrVoid) {
+        play.result = 'VOID';
+        play.actual = 0;
+        updated++;
+        voidedOnly++;
+        modified = true;
+      }
+      continue;
+    }
+
+    if ((playPair && voidPairKeys.has(playPair)) || voidTeams.has(match.team || playTeam) || match.toiSec === 0) {
       play.result = 'VOID';
       play.actual = 0;
+      voidedOnly++;
     } else {
       const val = mkt === 'points' || mkt === 'pts' ? match.pts : match.sog;
       play.actual = val;
@@ -827,9 +1289,21 @@ export function gradeNhlPickerWithRawBoxes(gamesMap: Record<string, any>, target
       } else {
         play.result = 'MISS';
       }
+      gradedOnly++;
+      if (match.gameDate && match.gameDate !== targetDate) {
+        dateSkewGraded++;
+        console.info(`[sweep] NHL date-skew grade: snapshot=${targetDate} officialGameDate=${match.gameDate} matchup=${match.pairKey} player="${play.player}" market=${mkt} actual=${val}`);
+      }
     }
-    graded++;
+    updated++;
     modified = true;
+  }
+
+  if (options?.statsOut) {
+    options.statsOut.finalBoxes = finalBoxes;
+    options.statsOut.graded += gradedOnly;
+    options.statsOut.voided += voidedOnly;
+    options.statsOut.dateSkewGraded += dateSkewGraded;
   }
 
   if (modified) {
@@ -837,13 +1311,195 @@ export function gradeNhlPickerWithRawBoxes(gamesMap: Record<string, any>, target
       setItem(`${PICKER_PREFIX}nhl_${targetDate}`, JSON.stringify(snap));
     } catch { /* ignore */ }
   }
+  if (typeof window !== 'undefined' && updated > 0) {
+    window.dispatchEvent(new CustomEvent('gatekeep_picker_graded', { detail: { sport: 'nhl', count: updated } }));
+  }
 
-  return graded;
+  return updated;
+}
+
+/**
+ * Backfill duplicate PENDING plays from already-graded plays within +/- `windowDays`
+ * (matches sport + normalized player + normalized market + side + line + canonical matchup teams).
+ */
+export function backfillDuplicatePendingPlays(options?: {
+  sports?: string[];
+  windowDays?: number;
+}): {
+  copied: number;
+  bySport: Record<string, number>;
+  byDate: Record<string, number>;
+} {
+  const sports = options?.sports || ['nhl', 'nba', 'nfl', 'mlb'];
+  const windowDays = options?.windowDays ?? 1;
+  const bySport: Record<string, number> = { nhl: 0, nba: 0, nfl: 0, mlb: 0 };
+  const byDate: Record<string, number> = {};
+  let copied = 0;
+
+  type GradedCandidate = {
+    date: string;
+    result: NonNullable<GradedPickerPlay['result']>;
+    actual: number | null;
+  };
+
+  for (const sport of sports) {
+    const dates = getStoredDates(sport);
+    if (dates.length === 0) continue;
+
+    const snapshotsByDate = new Map<string, DailyPickerSnapshot>();
+    const gradedIndex = new Map<string, GradedCandidate[]>();
+
+    const makeKey = (p: GradedPickerPlay): string | null => {
+      const pairKey = canonicalMatchupKey(sport, p.team, p.opp, p.matchup);
+      if (!pairKey) return null;
+      return [
+        sport,
+        normalizePlayerName(p.player),
+        normalizeMarketKey(p.market),
+        String(p.side).toUpperCase(),
+        Number(p.line),
+        pairKey
+      ].join('|');
+    };
+
+    for (const d of dates) {
+      const snap = getDailyPickerSnapshot(sport, d);
+      if (!snap) continue;
+      snapshotsByDate.set(d, snap);
+      for (const p of snap.plays) {
+        if (p.result === null) continue;
+        const k = makeKey(p);
+        if (!k) continue;
+        const arr = gradedIndex.get(k) || [];
+        arr.push({ date: d, result: p.result, actual: p.actual ?? null });
+        gradedIndex.set(k, arr);
+      }
+    }
+
+    for (const [d, snap] of snapshotsByDate.entries()) {
+      let modified = false;
+      for (const p of snap.plays) {
+        if (p.result !== null) continue;
+        const k = makeKey(p);
+        if (!k) continue;
+        const candidates = (gradedIndex.get(k) || []).filter(
+          c => Math.abs(dayDiffIso(d, c.date)) <= windowDays
+        );
+        if (candidates.length === 0) continue;
+
+        candidates.sort((a, b) => {
+          const aVoid = a.result === 'VOID' ? 1 : 0;
+          const bVoid = b.result === 'VOID' ? 1 : 0;
+          if (aVoid !== bVoid) return aVoid - bVoid;
+          return Math.abs(dayDiffIso(d, a.date)) - Math.abs(dayDiffIso(d, b.date));
+        });
+
+        const best = candidates[0];
+        p.result = best.result;
+        p.actual = best.actual;
+        modified = true;
+        copied++;
+        bySport[sport] = (bySport[sport] || 0) + 1;
+        const dateKey = `${sport}:${d}`;
+        byDate[dateKey] = (byDate[dateKey] || 0) + 1;
+        if (best.date !== d) {
+          console.info(`[sweep] Backfilled duplicate pending ${sport.toUpperCase()} ${d} <- ${best.date}: ${p.player} (${p.market} ${p.side} ${p.line}) => ${best.result}`);
+        }
+      }
+      if (modified) {
+        try {
+          setItem(`${PICKER_PREFIX}${sport}_${d}`, JSON.stringify(snap));
+        } catch { /* ignore */ }
+      }
+    }
+  }
+
+  if (typeof window !== 'undefined' && copied > 0) {
+    window.dispatchEvent(new CustomEvent('gatekeep_picker_graded', { detail: { source: 'duplicate_backfill', count: copied } }));
+  }
+
+  return { copied, bySport, byDate };
+}
+
+/**
+ * Grades NFL picker plays directly from nflverse final receptions payload (/api/nfl/grades).
+ */
+export function gradeNflPickerWithGradesPayload(
+  payload: {
+    season: number;
+    week: number;
+    finalTeams: string[];
+    actuals: Record<string, { played: boolean; actual: number; team: string }>;
+  },
+  targetDate?: string
+): number {
+  if (!payload || !Array.isArray(payload.finalTeams) || payload.finalTeams.length === 0) return 0;
+  const finals = new Set(payload.finalTeams.map(t => normalizeNflTeam(t)));
+  const dates = targetDate ? [targetDate] : getStoredDates('nfl');
+  let totalGraded = 0;
+
+  for (const d of dates) {
+    const snap = getDailyPickerSnapshot('nfl', d);
+    if (!snap) continue;
+
+    let modified = false;
+    for (const play of snap.plays) {
+      if (play.result !== null) continue;
+      const playTeam = normalizeNflTeam(play.team || '');
+      const hit = payload.actuals?.[normalizePlayerName(play.player)];
+      const teamFinal = (playTeam && finals.has(playTeam)) || (hit && finals.has(normalizeNflTeam(hit.team)));
+      if (!teamFinal) continue;
+
+      if (!hit || !hit.played) {
+        play.result = 'VOID';
+        play.actual = 0;
+      } else {
+        const val = hit.actual;
+        play.actual = val;
+        const isOver = play.side.toUpperCase() === 'OVER';
+        if (val === play.line) {
+          play.result = 'PUSH';
+        } else if (isOver ? val > play.line : val < play.line) {
+          play.result = 'HIT';
+        } else {
+          play.result = 'MISS';
+        }
+      }
+      totalGraded++;
+      modified = true;
+    }
+
+    if (modified) {
+      try {
+        setItem(`${PICKER_PREFIX}nfl_${d}`, JSON.stringify(snap));
+      } catch { /* ignore */ }
+    }
+  }
+
+  if (typeof window !== 'undefined' && totalGraded > 0) {
+    window.dispatchEvent(new CustomEvent('gatekeep_picker_graded', { detail: { sport: 'nfl', count: totalGraded } }));
+  }
+  return totalGraded;
+}
+
+export interface SweepDateDiagnostics {
+  date: string;
+  sport: string;
+  scheduleGames: number;
+  finalBoxes: number;
+  graded: number;
+  voided: number;
+  stillPending: number;
+  dateSkewCopies: number;
 }
 
 export interface SweepResult {
   totalGraded: number;
+  stillPending: number;
+  dates: string[];
+  dateSkewCopies: number;
   bySport: Record<string, number>;
+  perDate: SweepDateDiagnostics[];
   timestamp: number;
   sweepType: 'morning_force' | 'scheduled' | 'manual';
 }
@@ -851,7 +1507,11 @@ export interface SweepResult {
 export interface LastSweepMeta {
   at: number;
   totalGraded: number;
+  stillPending: number;
+  dates: string[];
+  dateSkewCopies: number;
   bySport: Record<string, number>;
+  perDate?: SweepDateDiagnostics[];
   sweepType?: string;
 }
 
@@ -863,40 +1523,124 @@ export function getLastSweepMeta(): LastSweepMeta | null {
   return null;
 }
 
-export async function sweepPendingPickerGrades(options?: { force?: boolean; manual?: boolean }): Promise<SweepResult> {
+export function countPendingPickerPlays(sport?: string, maxDate?: string): number {
+  const sports = sport && sport !== 'all' ? [sport] : ['nhl', 'nba', 'nfl', 'mlb'];
+  let pending = 0;
+  for (const s of sports) {
+    for (const d of getStoredDates(s)) {
+      if (maxDate && d > maxDate) continue;
+      const snap = getDailyPickerSnapshot(s, d);
+      if (!snap) continue;
+      for (const p of snap.plays) {
+        if (p.result === null) pending++;
+      }
+    }
+  }
+  return pending;
+}
+
+export function getSweepTargetDates(dates: string[], todayIso: string, fullHistory: boolean): string[] {
+  const cutoff14 = addDaysIso(todayIso, -14);
+  return dates.filter(d => {
+    if (d > todayIso) return false;
+    return fullHistory ? true : d >= cutoff14;
+  });
+}
+
+export async function sweepPendingPickerGrades(options?: {
+  force?: boolean;
+  manual?: boolean;
+  todayIso?: string;
+}): Promise<SweepResult> {
   const now = new Date();
   const currentHour = now.getHours();
   const isMorningSweep = currentHour >= 5 && currentHour <= 12;
-  const force = options?.force || isMorningSweep;
+  const fullHistory = Boolean(options?.force || options?.manual);
+  const todayIso = options?.todayIso || getTodayIsoDate();
 
   const result: SweepResult = {
     totalGraded: 0,
+    stillPending: 0,
+    dates: [],
+    dateSkewCopies: 0,
     bySport: { nba: 0, nhl: 0, nfl: 0, mlb: 0 },
+    perDate: [],
     timestamp: Date.now(),
     sweepType: options?.manual ? 'manual' : isMorningSweep ? 'morning_force' : 'scheduled'
   };
 
-  const todayIso = now.toISOString().slice(0, 10);
-  const cutoff = new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10);
+  const diagMap = new Map<string, SweepDateDiagnostics>();
+  const ensureDiag = (sport: string, date: string): SweepDateDiagnostics => {
+    const key = `${sport}:${date}`;
+    let entry = diagMap.get(key);
+    if (!entry) {
+      entry = {
+        date,
+        sport,
+        scheduleGames: 0,
+        finalBoxes: 0,
+        graded: 0,
+        voided: 0,
+        stillPending: 0,
+        dateSkewCopies: 0,
+      };
+      diagMap.set(key, entry);
+    }
+    return entry;
+  };
+
+  // 0. Backfill duplicate PENDING plays from already-graded plays within +/-1 day (same matchup/player/market/side/line)
+  try {
+    const backfill = backfillDuplicatePendingPlays({ windowDays: 1 });
+    if (backfill.copied > 0) {
+      result.dateSkewCopies += backfill.copied;
+      result.totalGraded += backfill.copied;
+      for (const [sp, count] of Object.entries(backfill.bySport)) {
+        result.bySport[sp] = (result.bySport[sp] || 0) + count;
+      }
+      for (const [spDate, count] of Object.entries(backfill.byDate)) {
+        const [sp, d] = spDate.split(':');
+        const diag = ensureDiag(sp, d);
+        diag.dateSkewCopies += count;
+        diag.graded += count;
+      }
+    }
+  } catch (err) {
+    console.warn('[sweep] Duplicate backfill error:', err);
+  }
+
+  const refreshAmp = fullHistory ? '&refresh=1' : '';
+  const refreshQ = fullHistory ? '?refresh=1' : '';
 
   // 1. NBA Sweep
   try {
-    const nbaDates = getStoredDates('nba');
-    const datesToGrade = nbaDates.filter(d => {
-      if (d > todayIso) return false;
-      if (force && d >= cutoff) return true;
+    const nbaCandidateDates = getSweepTargetDates(getStoredDates('nba'), todayIso, fullHistory);
+    const datesToGrade = nbaCandidateDates.filter(d => {
       const snap = getDailyPickerSnapshot('nba', d);
       return snap && snap.plays.some(p => p.result === null);
     });
 
     if (datesToGrade.length > 0) {
-      const res = await fetch(`/api/nba/actuals?dates=${datesToGrade.join(',')}`);
+      for (const d of datesToGrade) ensureDiag('nba', d);
+      const res = await fetch(`/api/nba/actuals?dates=${datesToGrade.join(',')}${refreshAmp}`);
       if (res.ok) {
         const data = await res.json();
         if (data && Array.isArray(data.lines) && data.lines.length > 0) {
+          const beforeByDate = new Map<string, number>();
+          for (const d of datesToGrade) {
+            beforeByDate.set(d, countPendingPickerPlays('nba', d));
+          }
           const gradedNba = gradeNbaPickerWithBoxLines(data.lines);
-          result.bySport.nba = gradedNba;
+          result.bySport.nba = (result.bySport.nba || 0) + gradedNba;
           result.totalGraded += gradedNba;
+          for (const d of datesToGrade) {
+            const snap = getDailyPickerSnapshot('nba', d);
+            const diag = ensureDiag('nba', d);
+            const rem = snap ? snap.plays.filter(p => p.result === null).length : 0;
+            const prevPending = beforeByDate.get(d) ?? rem;
+            diag.graded += Math.max(0, prevPending - rem);
+            diag.stillPending = rem;
+          }
         }
       }
     }
@@ -904,33 +1648,86 @@ export async function sweepPendingPickerGrades(options?: { force?: boolean; manu
     console.warn('[sweep] NBA error:', err);
   }
 
-  // 2. NHL Sweep
+  // 2. NHL Sweep — resolve real games across [d-1, d, d+1] by matchup teams
   try {
-    const nhlDates = getStoredDates('nhl');
-    const datesToGrade = nhlDates.filter(d => {
-      if (d > todayIso) return false;
-      if (force && d >= cutoff) return true;
+    const nhlCandidateDates = getSweepTargetDates(getStoredDates('nhl'), todayIso, fullHistory);
+    const datesToGrade = nhlCandidateDates.filter(d => {
       const snap = getDailyPickerSnapshot('nhl', d);
       return snap && snap.plays.some(p => p.result === null);
     });
 
-    for (const d of datesToGrade) {
+    const scheduleCache = new Map<string, NhlScheduleCandidate[]>();
+    const rawBoxCache = new Map<string, any>();
+
+    const getScheduleForDate = async (dateStr: string): Promise<NhlScheduleCandidate[]> => {
+      if (scheduleCache.has(dateStr)) return scheduleCache.get(dateStr)!;
       try {
-        const sRes = await fetch(`/api/nhl/schedule?date=${d}`);
+        const sRes = await fetch(`/api/nhl/schedule?date=${dateStr}${refreshAmp}`);
         if (sRes.ok) {
           const sData = await sRes.json();
-          const gameIds = (sData?.games || []).map((g: any) => g.id || g.gameId).filter(Boolean);
-          if (gameIds.length > 0) {
-            const bRes = await fetch(`/api/nhl/boxscores?gameIds=${gameIds.join(',')}`);
-            if (bRes.ok) {
-              const bData = await bRes.json();
-              if (bData?.games) {
-                const graded = gradeNhlPickerWithRawBoxes(bData.games, d);
-                result.bySport.nhl += graded;
-                result.totalGraded += graded;
-              }
+          const games = Array.isArray(sData?.games) ? sData.games : [];
+          scheduleCache.set(dateStr, games);
+          return games;
+        }
+      } catch { /* ignore */ }
+      scheduleCache.set(dateStr, []);
+      return [];
+    };
+
+    const getBoxesForIds = async (ids: number[]): Promise<Record<string, any>> => {
+      const missing = ids.filter(id => !rawBoxCache.has(String(id)));
+      for (let i = 0; i < missing.length; i += 35) {
+        const chunk = missing.slice(i, i + 35);
+        try {
+          const bRes = await fetch(`/api/nhl/boxscores?gameIds=${chunk.join(',')}${refreshAmp}`);
+          if (bRes.ok) {
+            const bData = await bRes.json();
+            for (const [gid, box] of Object.entries<any>(bData?.games || {})) {
+              if (box) rawBoxCache.set(String(gid), box);
             }
           }
+        } catch { /* continue */ }
+      }
+      const subset: Record<string, any> = {};
+      for (const id of ids) {
+        const box = rawBoxCache.get(String(id));
+        if (box) subset[String(id)] = box;
+      }
+      return subset;
+    };
+
+    for (const d of datesToGrade) {
+      const diag = ensureDiag('nhl', d);
+      try {
+        const snap = getDailyPickerSnapshot('nhl', d);
+        if (!snap) continue;
+        const pendingPlays = snap.plays.filter(p => p.result === null);
+        if (pendingPlays.length === 0) continue;
+
+        const windowDates = [addDaysIso(d, -1), d, addDaysIso(d, 1)];
+        const windowGames = await Promise.all(windowDates.map(wd => getScheduleForDate(wd)));
+        const schedulesByDate: Record<string, NhlScheduleCandidate[]> = {};
+        windowDates.forEach((wd, idx) => { schedulesByDate[wd] = windowGames[idx]; });
+
+        const resolved = resolveNhlScheduleGamesForPendingPlays(pendingPlays, schedulesByDate, d);
+        diag.scheduleGames = resolved.scheduleGamesOnDate;
+
+        for (const skew of resolved.dateSkewMatches) {
+          console.info(`[sweep] NHL date-skew match: snapshotDate=${skew.snapshotDate} officialGameDate=${skew.gameDate} gameId=${skew.gameId} (${skew.matchup})`);
+        }
+
+        if (resolved.resolvedGameIds.length > 0) {
+          const boxesMap = await getBoxesForIds(resolved.resolvedGameIds);
+          const statsOut = { finalBoxes: 0, graded: 0, voided: 0, dateSkewGraded: 0 };
+          const updated = gradeNhlPickerWithRawBoxes(boxesMap, d, {
+            gameDatesById: resolved.gameDateById,
+            statsOut
+          });
+          diag.finalBoxes = statsOut.finalBoxes;
+          diag.graded += statsOut.graded;
+          diag.voided += statsOut.voided;
+          result.bySport.nhl = (result.bySport.nhl || 0) + updated;
+          result.totalGraded += updated;
         }
       } catch { /* continue */ }
     }
@@ -938,15 +1735,87 @@ export async function sweepPendingPickerGrades(options?: { force?: boolean; manu
     console.warn('[sweep] NHL error:', err);
   }
 
+  // 3. NFL Sweep
+  try {
+    const nflDates = getSweepTargetDates(getStoredDates('nfl'), todayIso, fullHistory).filter(d => {
+      const snap = getDailyPickerSnapshot('nfl', d);
+      return snap && snap.plays.some(p => p.result === null);
+    });
+    if (nflDates.length > 0) {
+      for (const d of nflDates) ensureDiag('nfl', d);
+      const seasonWeeks = new Set<string>();
+      try {
+        const rawSnaps = getItem('gatekeep_nfl_snapshots_v15');
+        if (rawSnaps) {
+          const parsed = JSON.parse(rawSnaps);
+          if (Array.isArray(parsed)) {
+            for (const s of parsed) {
+              if (s?.season && s?.week && s?.hasMarket !== false) {
+                seasonWeeks.add(`${s.season}-${s.week}`);
+              }
+            }
+          }
+        }
+      } catch { /* ignore */ }
+      if (seasonWeeks.size === 0) {
+        const slateRes = await fetch(`/api/nfl/slate${refreshQ}`);
+        if (slateRes.ok) {
+          const slate = await slateRes.json();
+          if (slate?.season && slate?.week) seasonWeeks.add(`${slate.season}-${slate.week}`);
+        }
+      }
+      for (const sw of seasonWeeks) {
+        const [se, wk] = sw.split('-').map(Number);
+        if (!se || !wk) continue;
+        const gRes = await fetch(`/api/nfl/grades?season=${se}&week=${wk}${refreshAmp}`);
+        if (gRes.ok) {
+          const payload = await gRes.json();
+          const gradedNfl = gradeNflPickerWithGradesPayload(payload);
+          result.bySport.nfl = (result.bySport.nfl || 0) + gradedNfl;
+          result.totalGraded += gradedNfl;
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[sweep] NFL error:', err);
+  }
+
+  // Compute exact remaining pending counts across all stored snapshots <= todayIso
+  for (const sp of ['nhl', 'nba', 'nfl', 'mlb']) {
+    for (const d of getStoredDates(sp)) {
+      if (d > todayIso) continue;
+      const snap = getDailyPickerSnapshot(sp, d);
+      if (!snap) continue;
+      const rem = snap.plays.filter(p => p.result === null).length;
+      if (rem > 0 || diagMap.has(`${sp}:${d}`)) {
+        const diag = ensureDiag(sp, d);
+        diag.stillPending = rem;
+      }
+      result.stillPending += rem;
+    }
+  }
+
+  const touchedDates = new Set<string>();
+  for (const entry of diagMap.values()) {
+    touchedDates.add(entry.date);
+    result.perDate.push(entry);
+  }
+  result.perDate.sort((a, b) => (a.date === b.date ? a.sport.localeCompare(b.sport) : b.date.localeCompare(a.date)));
+  result.dates = Array.from(touchedDates).sort((a, b) => b.localeCompare(a));
+
   if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent('gatekeep_sweep_requested', { detail: { force, manual: options?.manual } }));
+    window.dispatchEvent(new CustomEvent('gatekeep_sweep_requested', { detail: { force: fullHistory, manual: options?.manual } }));
   }
 
   try {
     setItem('gatekeep_last_sweep_meta', JSON.stringify({
       at: Date.now(),
       totalGraded: result.totalGraded,
+      stillPending: result.stillPending,
+      dates: result.dates,
+      dateSkewCopies: result.dateSkewCopies,
       bySport: result.bySport,
+      perDate: result.perDate,
       sweepType: result.sweepType
     }));
   } catch { /* ignore */ }

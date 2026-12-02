@@ -6,11 +6,12 @@ import type { NflGameContext } from '../types/nfl';
  * official injury report, position ratios) built server-side from nflverse.
  * Returns null on any failure so the UI can say so instead of guessing.
  */
-export async function fetchNflSlate(opts: { season?: number; week?: number } = {}): Promise<NflSlate | null> {
+export async function fetchNflSlate(opts: { season?: number; week?: number; refresh?: boolean } = {}): Promise<NflSlate | null> {
   try {
     const q = new URLSearchParams();
     if (opts.season) q.set('season', String(opts.season));
     if (opts.week) q.set('week', String(opts.week));
+    if (opts.refresh) q.set('refresh', '1');
     const res = await fetch(`/api/nfl/slate${q.toString() ? `?${q}` : ''}`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
@@ -36,9 +37,9 @@ export interface NflGradesPayload {
 }
 
 /** Real final receptions for a finished week (nflverse), no simulation. */
-export async function fetchNflGrades(season: number, week: number): Promise<NflGradesPayload | null> {
+export async function fetchNflGrades(season: number, week: number, refresh = false): Promise<NflGradesPayload | null> {
   try {
-    const res = await fetch(`/api/nfl/grades?season=${season}&week=${week}`);
+    const res = await fetch(`/api/nfl/grades?season=${season}&week=${week}${refresh ? '&refresh=1' : ''}`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return (await res.json()) as NflGradesPayload;
   } catch (e) {

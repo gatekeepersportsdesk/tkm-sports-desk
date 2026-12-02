@@ -4,6 +4,7 @@ import { scoreMlbHit, MLB_DEFAULT_TUNE } from '../model/mlb_engine';
 import { batterForEngine, roundOf } from './mlb_stats';
 import { CardRow, LABELS, Outcome, gradeCardRows, summarizeCard } from './card_core';
 import { MlbBoxResult } from './mlb_grade';
+import { extractFormLock } from './form_gates';
 
 export const MLB_MARKETS = ['hit'];
 export const MLB_MARKET_LABEL: Record<string, string> = { hit: '0.5 hits' };
@@ -28,12 +29,16 @@ export function captureMlbCard(games: MlbGameMatchup[], existing: Set<string>, d
       const hit = scoreMlbHit(batterForEngine(b), oppSp, g.park, roundOf(g.gameType), 4.4, tune);
       if (!Number.isFinite(hit.calP) || !(hit.ab > 0) || !Number.isFinite(hit.ba)) continue;
       const pOver = hit.calP; // P(>= 1 hit), no push possible at 0.5
+      const lean: 'OVER' | 'UNDER' = pOver >= 0.5 ? 'OVER' : 'UNDER';
+      const recentHits: number[] | undefined = Array.isArray((b as any).recentHits) ? (b as any).recentHits : undefined;
+      const formAtLock = extractFormLock(recentHits, 0.5, lean);
       out.push({
         id, date, capturedAt: now, gameId: String(g.gamePk), market: 'hit', playerId: b.id, name: b.name, team: b.team,
-        opp: b.isHome ? g.away : g.home, mu: hit.ba * hit.ab, r: null, line: 0.5, lean: pOver >= 0.5 ? 'OVER' : 'UNDER', pOver,
+        opp: b.isHome ? g.away : g.home, mu: hit.ba * hit.ab, r: null, line: 0.5, lean, pOver,
         pm: hit.ab, avg: Number.isFinite(b.seasonBa) ? b.seasonBa * hit.ab : null,
         inputs: hit.inputsReal && b.inputsSource === 'REAL' ? 'REAL' : b.inputsSource === 'UNKNOWN' ? 'UNKNOWN' : 'ESTIMATED',
-        avail: b.availability ?? 'UNKNOWN', result: null, actual: null, minutes: null, err: null
+        avail: b.availability ?? 'UNKNOWN', result: null, actual: null, minutes: null, err: null,
+        ...(formAtLock ? { formAtLock } : {})
       });
     }
   }

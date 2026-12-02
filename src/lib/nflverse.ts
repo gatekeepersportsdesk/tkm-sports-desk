@@ -85,6 +85,11 @@ export function normalizeNflTeam(code: string | undefined | null): string {
 
 export function normalizePlayerName(name: string): string {
   return (name || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/ø/gi, 'o')
+    .replace(/æ/gi, 'ae')
+    .replace(/ł/gi, 'l')
     .toLowerCase()
     .replace(/[.'’\-]/g, '')
     .replace(/\s+(jr|sr|iii|ii|iv|v)$/, '')
@@ -119,6 +124,7 @@ export interface PlayerAgg {
   receptions: number;
   routes: number;
   recentSnapPct: number;
+  recentReceptions: number[];
   lastWeek: number;
 }
 
@@ -254,6 +260,7 @@ function aggregate(weeks: PlayerWeek[], beforeWeek: number): Map<string, PlayerA
       }
     }
     const recent = pcts.slice(-4);
+    const recentReceptions = played.slice(-10).reverse().map(w => w.receptions);
     const last = played[played.length - 1];
     out.set(gsis, {
       gsis,
@@ -265,6 +272,7 @@ function aggregate(weeks: PlayerWeek[], beforeWeek: number): Map<string, PlayerA
       receptions,
       routes,
       recentSnapPct: recent.length ? recent.reduce((s, v) => s + v, 0) / recent.length : 0,
+      recentReceptions,
       lastWeek: last.week
     });
   });
@@ -338,7 +346,8 @@ export function buildNflReceiverStats(opts: BuildReceiversOptions): Record<strin
       asOfWeek: opts.week - 1,
       gsis_id: a.gsis,
       absence_g: absence[a.team] && !absence[a.team].names.includes(a.name) ? absence[a.team].g : 0,
-      absence_note: absence[a.team] && !absence[a.team].names.includes(a.name) ? absence[a.team].names.join(', ') : undefined
+      absence_note: absence[a.team] && !absence[a.team].names.includes(a.name) ? absence[a.team].names.join(', ') : undefined,
+      recentReceptions: a.recentReceptions
     };
     (out[a.team] = out[a.team] || []).push(stats);
   });
@@ -386,6 +395,83 @@ export function easternKickoffMs(gameday: string, gametime: string): number | nu
   return null;
 }
 
+/**
+ * Detects fabricated/synthetic week-code matchup strings such as "2026-10-SEA@LV" or "2026-6-CHI@ATL".
+ */
+export function isSyntheticWeekCodeMatchup(val: string | undefined | null): boolean {
+  const s = (val || '').trim();
+  if (!s) return false;
+  return /^\d{4}-w?\d{1,2}-/i.test(s) || /\b\d{4}-w?\d{1,2}-[a-z]{2,4}@[a-z]{2,4}\b/i.test(s);
+}
+
+/**
+ * Resolves a clean opponent team abbreviation (e.g. "LV") for an NFL prop snapshot
+ * using the real schedule first, then a validated `snap.opp`, else "TBD".
+ */
+export function resolveNflSnapshotOpp(
+  snap: { team: string; season?: number; week?: number; gameKey?: string; opp?: string },
+  games?: Record<string, NflGameContext> | NflGameContext[]
+): string {
+  const team = normalizeNflTeam(snap.team);
+  const gameList = !games
+    ? []
+    : Array.isArray(games)
+      ? games
+      : Object.values(games);
+
+  if (games && !Array.isArray(games) && snap.gameKey && games[snap.gameKey]) {
+    const g = games[snap.gameKey];
+    if (g.home === team) return g.away;
+    if (g.away === team) return g.home;
+  }
+
+  if (gameList.length > 0 && snap.season && snap.week) {
+    const found = gameList.find(
+      g => g.season === snap.season && g.week === snap.week && (g.home === team || g.away === team)
+    );
+    if (found) return found.home === team ? found.away : found.home;
+  }
+
+  const rawOpp = (snap.opp || '').trim();
+  if (rawOpp && !isSyntheticWeekCodeMatchup(rawOpp) && /^[A-Za-z]{2,4}$/.test(rawOpp)) {
+    const normOpp = normalizeNflTeam(rawOpp);
+    if (normOpp && normOpp !== team) return normOpp;
+  }
+
+  return 'TBD';
+}
+
+/**
+ * Remaps any stored NFL snapshots that contain synthetic week-code gameKeys/opps
+ * onto real schedule games or clears synthetic keys / sets opp to 'TBD'.
+ */
+export function sanitizeNflSnapshots<T extends { team: string; season?: number; week?: number; gameKey: string; opp?: string }>(
+  snapshots: T[],
+  games?: Record<string, NflGameContext> | NflGameContext[]
+): T[] {
+  const gameList = !games ? [] : Array.isArray(games) ? games : Object.values(games);
+  return snapshots.map(s => {
+    const team = normalizeNflTeam(s.team);
+    const matched = gameList.find(
+      g => (s.gameKey && g.id === s.gameKey) ||
+           (s.season && s.week && g.season === s.season && g.week === s.week && (g.home === team || g.away === team))
+    );
+    if (matched) {
+      const opp = matched.home === team ? matched.away : matched.home;
+      if (s.gameKey !== matched.id || s.opp !== opp) {
+        return { ...s, gameKey: matched.id, opp };
+      }
+      return s;
+    }
+    const cleanGameKey = isSyntheticWeekCodeMatchup(s.gameKey) ? '' : (s.gameKey || '');
+    const cleanOpp = resolveNflSnapshotOpp(s);
+    if (cleanGameKey !== s.gameKey || cleanOpp !== s.opp) {
+      return { ...s, gameKey: cleanGameKey, opp: cleanOpp };
+    }
+    return s;
+  });
+}
+
 /** nflverse spread_line is the HOME team's expected margin (+ = home favored). */
 export function buildNflGames(rows: CsvRow[], season: number, week: number): NflGameContext[] {
   const out: NflGameContext[] = [];
@@ -398,8 +484,9 @@ export function buildNflGames(rows: CsvRow[], season: number, week: number): Nfl
     const spreadLine = num(r.spread_line);
     const total = num(r.total_line);
     const weekday = DAY_ORDER.includes(r.weekday) ? r.weekday : 'Sunday';
+    const realId = (r.espn && r.espn.trim()) || (r.game_id && r.game_id.trim()) || `${away}_${home}`;
     out.push({
-      id: `${season}-${week}-${away}@${home}`,
+      id: realId,
       season,
       week,
       day: weekday as NflGameContext['day'],

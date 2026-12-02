@@ -4,7 +4,9 @@ import {
   getNhlContextAdjustments,
   loadNhlContextPriorsSync,
   normalizeName,
-  normalizeTeam
+  normalizeTeam,
+  formatContextImpactPct,
+  formatContextAdjustmentChip
 } from './nhl_context_priors';
 
 test('NHL Context Priors: Normalization helpers', () => {
@@ -50,4 +52,28 @@ test('NHL Context Priors: Missing player falls back gracefully', () => {
   assert.strictEqual(adj.adjustments.length, 0);
   assert.strictEqual(adj.totalFactor, 1.0);
   assert.strictEqual(adj.summary, '');
+});
+
+test('NHL Context Priors: Chip formatting never double-multiplies percentage points', () => {
+  assert.strictEqual(formatContextImpactPct(-11), '-11%');
+  assert.strictEqual(formatContextImpactPct(12), '+12%');
+  assert.strictEqual(formatContextImpactPct(4), '+4%');
+  assert.strictEqual(formatContextImpactPct(-8), '-8%');
+
+  assert.strictEqual(
+    formatContextAdjustmentChip({ label: 'Opp defense: stingy −11%', impactPct: -11 }),
+    'Opp defense: stingy −11%'
+  );
+  assert.strictEqual(
+    formatContextAdjustmentChip({ label: 'PP1 +12%', impactPct: 12 }),
+    'PP1 +12%'
+  );
+  assert.strictEqual(
+    formatContextAdjustmentChip({ label: 'High danger +4%', impactPct: 4 }),
+    'High danger +4%'
+  );
+  assert.strictEqual(
+    formatContextAdjustmentChip({ label: 'Custom Prior', impactPct: -11 }),
+    'Custom Prior -11%'
+  );
 });

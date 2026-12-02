@@ -75,6 +75,56 @@ export function isWeakL10Form(form: DeskFormSample | null | undefined): boolean 
   return form != null && form.l10HitRate !== null && form.l10HitRate < 0.40;
 }
 
+/**
+ * Tier 1 qualifier for Process sort: true when either L5 or L10 hit rate
+ * against the displayed line/side is >= 70%. Missing logs return false.
+ */
+export function isProcessFormQualifying(form: DeskFormSample | null | undefined): boolean {
+  if (!form) return false;
+  const l5Ok = form.l5HitRate !== null && form.l5HitRate >= 0.70 - 1e-9;
+  const l10Ok = form.l10HitRate !== null && form.l10HitRate >= 0.70 - 1e-9;
+  return l5Ok || l10Ok;
+}
+
+export interface ProcessComparable {
+  formQualifying: boolean;
+  processScore: number;
+  modelWinProb: number;
+  edge: number;
+  weakForm?: boolean;
+  tieMu?: number;
+}
+
+/**
+ * Two-tier Process comparator:
+ *  1. Tier 1 (L5 >= 70% OR L10 >= 70%) always above Tier 2 (everyone else, including missing form)
+ *  2. Optional L10 < 40% deprioritization within Tier 2
+ *  3. Within each tier: processScore descending
+ *  4. Stable tie-break: higher modelWinProb, then higher edge, then tieMu
+ */
+export function compareProcessDeskItems(
+  a: ProcessComparable,
+  b: ProcessComparable,
+  deprioritizeWeakForm = false
+): number {
+  if (a.formQualifying !== b.formQualifying) {
+    return a.formQualifying ? -1 : 1;
+  }
+  if (deprioritizeWeakForm && Boolean(a.weakForm) !== Boolean(b.weakForm)) {
+    return a.weakForm ? 1 : -1;
+  }
+  if (Math.abs(b.processScore - a.processScore) > 1e-12) {
+    return b.processScore - a.processScore;
+  }
+  if (Math.abs(b.modelWinProb - a.modelWinProb) > 1e-12) {
+    return b.modelWinProb - a.modelWinProb;
+  }
+  if (Math.abs(b.edge - a.edge) > 1e-12) {
+    return b.edge - a.edge;
+  }
+  return (b.tieMu ?? 0) - (a.tieMu ?? 0);
+}
+
 export interface DeskItemAccess<P> {
   sport: BetSport; market: string; cfg: BettableConfig;
   linesOf: (p: P) => number[];
@@ -85,6 +135,7 @@ export interface DeskItemAccess<P> {
   mu: (p: P) => number; pm: (p: P) => number | null;
   inputs: (p: P) => InputsSource | undefined; availability: (p: P) => AvailabilityStatus | undefined;
   sortBy?: DeskSortOption;
+  sideOf?: (p: P, line: number) => 'over' | 'under';
   formOf?: (p: P, line: number, side: 'over' | 'under') => DeskFormSample | null;
   deprioritizeWeakForm?: boolean;
 }
@@ -101,6 +152,8 @@ export interface DeskRow<P> {
   pBest: number;
   form: DeskFormSample | null;
   weakForm: boolean;
+  formQualifying: boolean;
+  processScore: number;
 }
 
 export const DESK_SORT_LABELS: Record<DeskSortOption, string> = {
@@ -124,14 +177,16 @@ export function rankDeskRows<P>(items: P[], a: DeskItemAccess<P>): DeskRow<P>[] 
     const bestHere = pick !== undefined || !best ? (shown ? bestLine([line], () => shown) : null) : best;
     let issue = bettableIssue({ sport: a.sport, market: a.market, mu: a.mu(p), pm: a.pm(p), inputs: a.inputs(p), availability: a.availability(p) }, a.cfg);
     if (!issue && bestHere) { const e = a.entryAt(p, bestHere.line); issue = juiceIssue(bestHere.side === 'over' ? e?.over : e?.under, a.cfg); }
-    const side: 'over' | 'under' = bestHere?.side ?? (shown && shown.pUnder > shown.pOver ? 'under' : 'over');
+    const side: 'over' | 'under' = a.sideOf ? a.sideOf(p, line) : (bestHere?.side ?? (shown && shown.pUnder > shown.pOver ? 'under' : 'over'));
     const pBest = shown ? (bestHere ? (bestHere.side === 'under' ? shown.pUnder : shown.pOver) : Math.max(shown.pOver, shown.pUnder)) : 0;
     const rawEdge = bestHere?.edge ?? (shown ? Math.max(shown.edgeOver ?? 0, shown.edgeUnder ?? 0) : 0);
     const edgeVal = rawEdge * (Math.abs(rawEdge) > 0 && Math.abs(rawEdge) <= 1 ? 100 : 1);
 
     const form = a.formOf ? a.formOf(p, line, side) : null;
     const weakForm = isWeakL10Form(form);
+    const formQualifying = isProcessFormQualifying(form);
     const priced = pricedLines.length > 0;
+    const processScore = computeProcessScore(pBest, edgeVal, priced, form);
 
     let sortKey: number;
     if (sortBy === 'prob') {
@@ -150,13 +205,13 @@ export function rankDeskRows<P>(items: P[], a: DeskItemAccess<P>): DeskRow<P>[] 
         sortKey = (l10 ?? l5 ?? 0) * 1000 + (l5 ?? 0) * 10 + (priced ? 1 : 0);
       }
     } else if (sortBy === 'process') {
-      sortKey = computeProcessScore(pBest, edgeVal, priced, form);
+      sortKey = processScore;
     } else {
       // Default: Edge (highest first)
       sortKey = rankKey('edge', bestHere, pBest);
     }
 
-    if (a.deprioritizeWeakForm && weakForm) {
+    if (sortBy !== 'process' && a.deprioritizeWeakForm && weakForm) {
       sortKey = Number.isFinite(sortKey) ? sortKey - 10000 : sortKey;
     }
 
@@ -170,9 +225,32 @@ export function rankDeskRows<P>(items: P[], a: DeskItemAccess<P>): DeskRow<P>[] 
       edge: edgeVal,
       pBest,
       form,
-      weakForm
+      weakForm,
+      formQualifying,
+      processScore
     };
   }).sort((x, y) => {
+    if (sortBy === 'process') {
+      return compareProcessDeskItems(
+        {
+          formQualifying: x.formQualifying,
+          processScore: x.processScore,
+          modelWinProb: x.pBest,
+          edge: x.edge,
+          weakForm: x.weakForm,
+          tieMu: a.mu(x.p)
+        },
+        {
+          formQualifying: y.formQualifying,
+          processScore: y.processScore,
+          modelWinProb: y.pBest,
+          edge: y.edge,
+          weakForm: y.weakForm,
+          tieMu: a.mu(y.p)
+        },
+        Boolean(a.deprioritizeWeakForm)
+      );
+    }
     if (y.key !== x.key) {
       if (!Number.isFinite(x.key) && !Number.isFinite(y.key)) return a.mu(y.p) - a.mu(x.p);
       return y.key - x.key;

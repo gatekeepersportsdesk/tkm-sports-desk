@@ -42,7 +42,7 @@ export function useDailyCard<T extends { id: string; date: string }>(storageKey:
  * true) and when the browser tab regains focus. Automatic runs are throttled to once per 5 minutes; `go(true)` is the
  * manual button and ignores the throttle. Never runs two at once.
  */
-export function useAutoGrade(run: () => Promise<void>, ready: unknown, open: boolean) {
+export function useAutoGrade(run: (manual?: boolean) => Promise<void>, ready: unknown, open: boolean) {
   const runRef = useRef(run);
   runRef.current = run;
   const busy = useRef(false);
@@ -51,7 +51,7 @@ export function useAutoGrade(run: () => Promise<void>, ready: unknown, open: boo
     if (busy.current) return;
     if (!manual && Date.now() - last.current < 5 * 60 * 1000) return;
     busy.current = true; last.current = Date.now();
-    try { await runRef.current(); } catch (e) { console.warn('auto-grade failed', e); } finally { busy.current = false; }
+    try { await runRef.current(manual); } catch (e) { console.warn('auto-grade failed', e); } finally { busy.current = false; }
   }, []);
   useEffect(() => { void go(false); }, [ready]);
   useEffect(() => { if (open) void go(false); }, [open]);

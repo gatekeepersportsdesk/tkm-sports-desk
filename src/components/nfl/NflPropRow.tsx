@@ -7,9 +7,11 @@ import { MarketVarianceBadge } from '../common/MarketVarianceBadge';
 import { useDisplaySettings } from '../common/DisplaySettingsContext';
 import { computePlayerCardForm, getEdgeColorClass } from '../../lib/player_card_form';
 import { PlayerFormRow } from '../common/PlayerFormRow';
+import { resolveNflSnapshotOpp } from '../../lib/nflverse';
 
 interface NflPropRowProps {
   snapshot: NflPropSnapshot;
+  opp?: string;
   isBetPlaced: boolean;
   isPotd?: boolean;
   onRecordBet: (snap: NflPropSnapshot) => void;
@@ -21,6 +23,7 @@ interface NflPropRowProps {
 
 export const NflPropRow: React.FC<NflPropRowProps> = ({
   snapshot,
+  opp,
   isBetPlaced,
   isPotd,
   onRecordBet,
@@ -150,7 +153,7 @@ export const NflPropRow: React.FC<NflPropRowProps> = ({
                     sport: 'nfl',
                     player: snapshot.player,
                     team: snapshot.team,
-                    opp: snapshot.gameKey || '',
+                    opp: opp || resolveNflSnapshotOpp(snapshot),
                     market: 'receptions',
                     side,
                     line: snapshot.line,

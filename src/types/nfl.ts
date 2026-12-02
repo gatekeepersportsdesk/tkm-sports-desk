@@ -20,6 +20,8 @@ export interface NflPlayerStats {
   absence_g?: number;
   /** names behind absence_g, for display */
   absence_note?: string;
+  /** Last up to 10 played games reception totals (newest first) */
+  recentReceptions?: number[];
 }
 
 export interface NflGameContext {
@@ -51,6 +53,7 @@ export interface NflPropSnapshot {
   player: string;
   pos: 'WR' | 'TE';
   team: string;
+  opp?: string;
   gameKey: string;
   line: number;
   overOdds: string;
@@ -93,6 +96,8 @@ export interface NflPropSnapshot {
   fromUser?: boolean;
   predictionHit?: boolean | null;
   analysisReason?: string;
+  /** Last up to 10 played games reception totals (newest first) */
+  recentReceptions?: number[];
 }
 
 export interface NflBetRecord {

@@ -158,9 +158,9 @@ app.get('/api/games/nhl', async (req, res) => {
 // The server only RELAYS raw JSON (with caching). Parsing is in src/lib/nhl_data.ts so it is unit-tested.
 const NHL_HEADERS = { Accept: 'application/json', 'User-Agent': 'GatekeepSportsDesk/1.0' };
 const nhlCache = new Map<string, { at: number; v: any }>();
-async function nhlJson(url: string, ttlMs: number): Promise<any | null> {
+async function nhlJson(url: string, ttlMs: number, bypassCache = false): Promise<any | null> {
   const hit = nhlCache.get(url);
-  if (hit && Date.now() - hit.at < ttlMs) return hit.v;
+  if (!bypassCache && hit && Date.now() - hit.at < ttlMs) return hit.v;
   try {
     const r = await fetch(url, { headers: NHL_HEADERS });
     if (!r.ok) return null;
@@ -175,7 +175,8 @@ async function nhlJson(url: string, ttlMs: number): Promise<any | null> {
 app.get('/api/nhl/schedule', async (req, res) => {
   try {
     const date = (req.query.date as string) || isoDate();
-    const data = await nhlJson(`https://api-web.nhle.com/v1/schedule/${date}`, 5 * 60 * 1000);
+    const bypass = req.query.refresh === '1';
+    const data = await nhlJson(`https://api-web.nhle.com/v1/schedule/${date}`, 5 * 60 * 1000, bypass);
     if (!data) throw new Error('NHL schedule unavailable');
     const games: any[] = [];
     for (const day of data.gameWeek || []) {
@@ -256,8 +257,9 @@ app.get('/api/nhl/injuries', async (_req, res) => {
 // Official box scores for grading (parsed client-side).
 app.get('/api/nhl/boxscores', async (req, res) => {
   try {
+    const bypass = req.query.refresh === '1';
     const ids = String(req.query.gameIds || '').split(',').map(x => x.trim()).filter(x => /^\d+$/.test(x)).slice(0, 40);
-    const rows = await pool(ids, 6, async id => [id, await nhlJson(`https://api-web.nhle.com/v1/gamecenter/${id}/boxscore`, 60 * 1000)] as const);
+    const rows = await pool(ids, 6, async id => [id, await nhlJson(`https://api-web.nhle.com/v1/gamecenter/${id}/boxscore`, 60 * 1000, bypass)] as const);
     return res.json({ games: Object.fromEntries(rows) });
   } catch (err: any) {
     console.error('NHL boxscores failed:', err);
@@ -269,9 +271,9 @@ app.get('/api/nhl/boxscores', async (req, res) => {
 // The server downloads and aggregates the CSVs (the prior-season file is ~17MB; the browser never parses it).
 const NBA_BOX_URL = (y: number) => `https://github.com/sportsdataverse/sportsdataverse-data/releases/download/espn_nba_player_boxscores/player_box_${y}.csv`;
 const nbaBoxCache = new Map<number, { at: number; rows: NbaBoxRow[] }>();
-async function getNbaBox(season: number, ttlMs: number): Promise<NbaBoxRow[]> {
+async function getNbaBox(season: number, ttlMs: number, bypassCache = false): Promise<NbaBoxRow[]> {
   const hit = nbaBoxCache.get(season);
-  if (hit && Date.now() - hit.at < ttlMs) return hit.rows;
+  if (!bypassCache && hit && Date.now() - hit.at < ttlMs) return hit.rows;
   const r = await fetch(NBA_BOX_URL(season), { headers: { 'User-Agent': 'GatekeepSportsDesk/1.0' } });
   if (!r.ok) throw new Error(`NBA box ${season} -> HTTP ${r.status}`);
   const rows = parseNbaBox(await r.text());
@@ -294,7 +296,8 @@ app.get('/api/nba/state', async (req, res) => {
 app.get('/api/nba/schedule', async (req, res) => {
   try {
     const date = (req.query.date as string) || isoDate();
-    const data = await nhlJson(`https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates=${date.replace(/-/g, '')}`, 5 * 60 * 1000);
+    const bypass = req.query.refresh === '1';
+    const data = await nhlJson(`https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates=${date.replace(/-/g, '')}`, 5 * 60 * 1000, bypass);
     if (!data) throw new Error('schedule unavailable');
     return res.json(data);
   } catch (err: any) {
@@ -315,11 +318,11 @@ app.get('/api/nba/injuries', async (_req, res) => {
 // Live ESPN game summary box scores for grading finished NBA games in real-time
 const espnBoxCache = new Map<string, { at: number; lines: NbaBoxLine[] }>();
 
-async function getEspnNbaBoxLinesForDate(date: string): Promise<NbaBoxLine[]> {
+async function getEspnNbaBoxLinesForDate(date: string, bypassCache = false): Promise<NbaBoxLine[]> {
   try {
     const compactDate = date.replace(/-/g, '');
     const schedUrl = `https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates=${compactDate}`;
-    const schedData = await nhlJson(schedUrl, 2 * 60 * 1000);
+    const schedData = await nhlJson(schedUrl, 2 * 60 * 1000, bypassCache);
     if (!schedData || !Array.isArray(schedData.events)) return [];
 
     const finishedEvents = schedData.events.filter((ev: any) =>
@@ -331,17 +334,18 @@ async function getEspnNbaBoxLinesForDate(date: string): Promise<NbaBoxLine[]> {
     await pool(finishedEvents, 6, async (ev: any) => {
       const gameId = String(ev.id);
       const cacheHit = espnBoxCache.get(gameId);
-      if (cacheHit && Date.now() - cacheHit.at < 24 * 60 * 60 * 1000) {
+      if (!bypassCache && cacheHit && Date.now() - cacheHit.at < 24 * 60 * 60 * 1000) {
         gameLines.push(...cacheHit.lines);
         return;
       }
 
       const sumUrl = `https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary?event=${gameId}`;
-      const sum = await nhlJson(sumUrl, 60 * 60 * 1000);
+      const sum = await nhlJson(sumUrl, 60 * 60 * 1000, bypassCache);
       if (!sum || !Array.isArray(sum.boxscore?.players)) return;
 
       const thisGameLines: NbaBoxLine[] = [];
       for (const team of sum.boxscore.players) {
+        const teamAbbr = String(team.team?.abbreviation || '');
         const statGroup = team.statistics?.[0];
         const names = statGroup?.names || [];
         const minIdx = names.indexOf('MIN');
@@ -369,6 +373,7 @@ async function getEspnNbaBoxLinesForDate(date: string): Promise<NbaBoxLine[]> {
             date,
             playerId,
             name: String(a.athlete?.displayName || a.athlete?.name || ''),
+            team: teamAbbr,
             minutes: min,
             dnp: dnp || min === 0,
             actual: { pts, reb, ast, tpm, pra: pts + reb + ast, stl, blk }
@@ -389,6 +394,7 @@ async function getEspnNbaBoxLinesForDate(date: string): Promise<NbaBoxLine[]> {
 // Real box lines for grading: ?dates=2026-10-24,2026-10-25 or ?gameIds=401909877
 app.get('/api/nba/actuals', async (req, res) => {
   try {
+    const bypass = req.query.refresh === '1';
     const dates = String(req.query.dates || '').split(',').map(x => x.trim()).filter(d => /^\d{4}-\d{2}-\d{2}$/.test(d)).slice(0, 30);
     const gameIds = String(req.query.gameIds || '').split(',').map(x => x.trim()).filter(x => /^\d+$/.test(x)).slice(0, 50);
     if (!dates.length && !gameIds.length) return res.json({ lines: [] });
@@ -402,17 +408,18 @@ app.get('/api/nba/actuals', async (req, res) => {
     if (gameIds.length > 0) {
       await pool(gameIds, 6, async (gameId: string) => {
         const cacheHit = espnBoxCache.get(gameId);
-        if (cacheHit && Date.now() - cacheHit.at < 24 * 60 * 60 * 1000) {
+        if (!bypass && cacheHit && Date.now() - cacheHit.at < 24 * 60 * 60 * 1000) {
           allLines.push(...cacheHit.lines);
           espnCount += cacheHit.lines.length;
           return;
         }
         const sumUrl = `https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary?event=${gameId}`;
-        const sum = await nhlJson(sumUrl, 60 * 60 * 1000);
+        const sum = await nhlJson(sumUrl, 60 * 60 * 1000, bypass);
         if (!sum || !Array.isArray(sum.boxscore?.players)) return;
         const thisGameLines: NbaBoxLine[] = [];
         const dateStr = sum.header?.competitions?.[0]?.date?.slice(0, 10) || isoDate();
         for (const team of sum.boxscore.players) {
+          const teamAbbr = String(team.team?.abbreviation || '');
           const statGroup = team.statistics?.[0];
           const names = statGroup?.names || [];
           const minIdx = names.indexOf('MIN');
@@ -438,6 +445,7 @@ app.get('/api/nba/actuals', async (req, res) => {
               date: dateStr,
               playerId,
               name: String(a.athlete?.displayName || a.athlete?.name || ''),
+              team: teamAbbr,
               minutes: min,
               dnp: dnp || min === 0,
               actual: { pts, reb, ast, tpm, pra: pts + reb + ast, stl, blk }
@@ -452,7 +460,7 @@ app.get('/api/nba/actuals', async (req, res) => {
 
     // 2. Primary: Live ESPN game summary box scores (real-time right after game finishes)
     for (const d of dates) {
-      const espnLines = await getEspnNbaBoxLinesForDate(d);
+      const espnLines = await getEspnNbaBoxLinesForDate(d, bypass);
       if (espnLines.length > 0) {
         allLines.push(...espnLines);
         espnCount += espnLines.length;
@@ -466,7 +474,7 @@ app.get('/api/nba/actuals', async (req, res) => {
       const seasons = Array.from(new Set(missingDates.map(nbaSeasonFor)));
       for (const sn of seasons) {
         try {
-          const csvRows = await getNbaBox(sn, 10 * 60 * 1000);
+          const csvRows = await getNbaBox(sn, 10 * 60 * 1000, bypass);
           const fallbackLines = boxLinesFor(csvRows, missingDates);
           if (fallbackLines.length > 0) {
             allLines.push(...fallbackLines);
@@ -490,9 +498,9 @@ app.get('/api/nba/actuals', async (req, res) => {
 const nflFileCache = new Map<number, { at: number; files: NflverseFiles }>();
 const NFL_CACHE_MS = 30 * 60 * 1000;
 
-async function getNflFiles(season: number): Promise<NflverseFiles> {
+async function getNflFiles(season: number, bypassCache = false): Promise<NflverseFiles> {
   const hit = nflFileCache.get(season);
-  if (hit && Date.now() - hit.at < NFL_CACHE_MS) return hit.files;
+  if (!bypassCache && hit && Date.now() - hit.at < NFL_CACHE_MS) return hit.files;
   const files = await downloadNflverseFiles(season, async url => {
     const r = await fetch(url, { headers: { 'User-Agent': 'GatekeepSportsDesk/1.0' } });
     if (!r.ok) throw new Error(`${url} -> ${r.status}`);
@@ -506,7 +514,8 @@ app.get('/api/nfl/slate', async (req, res) => {
   try {
     const season = req.query.season ? Number(req.query.season) : nflSeasonFor();
     const week = req.query.week ? Number(req.query.week) : undefined;
-    const files = await getNflFiles(season);
+    const bypass = req.query.refresh === '1';
+    const files = await getNflFiles(season, bypass);
     return res.json(buildNflSlate(files, { season, week }));
   } catch (err: any) {
     console.error('NFL slate failed:', err);
@@ -518,8 +527,9 @@ app.get('/api/nfl/grades', async (req, res) => {
   try {
     const season = Number(req.query.season) || nflSeasonFor();
     const week = Number(req.query.week);
+    const bypass = req.query.refresh === '1';
     if (!week) return res.status(400).json({ error: 'week required' });
-    const files = await getNflFiles(season);
+    const files = await getNflFiles(season, bypass);
     return res.json({ season, week, ...buildNflGrades(files, season, week) });
   } catch (err: any) {
     console.error('NFL grades failed:', err);

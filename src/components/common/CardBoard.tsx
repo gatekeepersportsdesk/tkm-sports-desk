@@ -4,6 +4,7 @@ import { Calendar, ChevronLeft, ChevronRight, ClipboardCheck, Download, Search, 
 import { getTodayIsoDate } from '../../lib/dates';
 import { getCardRowMarketVariance } from '../../lib/market_variance';
 import { MarketVarianceBadge } from './MarketVarianceBadge';
+import { evaluatePlayFormGate, formLockToCardForm } from '../../lib/form_gates';
 
 interface Props {
   rows: CardRow[];
@@ -81,6 +82,7 @@ export const CardBoard: React.FC<Props> = ({
   const [withEst, setWithEst] = useState(false);
   const [search, setSearch] = useState('');
   const [tableSort, setTableSort] = useState<TableSortOption>('date');
+  const [liveFormGate, setLiveFormGate] = useState(false);
 
   // Filter rows for the currently selected date (or all dates for cumulative view)
   const activeRows = useMemo(() => {
@@ -95,6 +97,22 @@ export const CardBoard: React.FC<Props> = ({
 
   const shown = useMemo(() => {
     let list = filterCardRows(activeRows, filter, market, edge, withEst).slice();
+    if (liveFormGate) {
+      list = list.filter(r => {
+        if (winPct(r) < 0.60 - 1e-9) return false;
+        const gate = evaluatePlayFormGate({
+          form: formLockToCardForm(r.formAtLock),
+          mu: r.mu,
+          line: r.line,
+          side: r.lean,
+          formFloor: 70,
+          minL5Floor: 60,
+          enforceForm: true,
+          strictMu: false
+        });
+        return gate.passed;
+      });
+    }
     if (search.trim()) {
       const q = search.trim().toLowerCase();
       list = list.filter(r => r.name.toLowerCase().includes(q) || r.team.toLowerCase().includes(q) || r.opp.toLowerCase().includes(q));
@@ -115,7 +133,7 @@ export const CardBoard: React.FC<Props> = ({
       if (tableSort === 'error_desc') return Math.abs(b.err ?? 0) - Math.abs(a.err ?? 0);
       return a.date === b.date ? b.capturedAt - a.capturedAt : a.date < b.date ? 1 : -1;
     });
-  }, [activeRows, filter, market, edge, withEst, search, tableSort]);
+  }, [activeRows, filter, market, edge, withEst, liveFormGate, search, tableSort]);
 
   const chip = (on: boolean) =>
     `px-2.5 py-1 rounded-full text-[11px] font-mono cursor-pointer transition ${
@@ -383,13 +401,18 @@ export const CardBoard: React.FC<Props> = ({
             >
               <option value="date">Date / Time (Default)</option>
               <option value="result">Result (HIT / MISS / PUSH / VOID)</option>
-              <option value="pct_desc">Model P desc (Highest %)</option>
-              <option value="pct_asc">Model P asc (Lowest %)</option>
+              <option value="pct_desc">Model P desc (Audit view — not live Edge card)</option>
+              <option value="pct_asc">Model P asc (Audit view — not live Edge card)</option>
               <option value="actual_desc">Actual stat desc</option>
               <option value="actual_asc">Actual stat asc</option>
               <option value="error_desc">Error (Largest surprise)</option>
             </select>
           </div>
+
+          <label className="flex items-center gap-1.5 text-[11px] font-mono text-cyan-300 cursor-pointer" title="Filter display using frozen AT-LOCK form >=70% (L5 >=60%) + Model >=60% without altering graded records">
+            <input type="checkbox" checked={liveFormGate} onChange={e => setLiveFormGate(e.target.checked)} className="accent-cyan-400" />
+            Apply live form gates
+          </label>
 
           <label className="flex items-center gap-1.5 text-[11px] font-mono text-[#8b97ac] cursor-pointer">
             <input type="checkbox" checked={withEst} onChange={e => setWithEst(e.target.checked)} className="accent-cyan-400" />
@@ -397,6 +420,13 @@ export const CardBoard: React.FC<Props> = ({
           </label>
         </div>
       </div>
+
+      {(tableSort === 'pct_desc' || tableSort === 'pct_asc') && (
+        <div className="p-2.5 rounded-xl border border-amber-500/50 bg-amber-950/35 text-amber-200 text-xs font-mono flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+          <span>Audit view — not live Edge card. Sorted by raw Model P across un-gated projections; live picks use Today&apos;s Plays form + model gates.</span>
+        </div>
+      )}
 
       {/* Graded Table Rows */}
       <div className="overflow-x-auto w-full">
@@ -438,6 +468,14 @@ export const CardBoard: React.FC<Props> = ({
                     {edge.has(r.id) && (
                       <span className="ml-1 text-[9px] text-emerald-300 border border-emerald-700 rounded px-1">
                         EDGE
+                      </span>
+                    )}
+                    {r.formAtLock && (
+                      <span
+                        className="ml-1 text-[9px] text-slate-300 bg-[#182232] border border-[#222d3e] rounded px-1"
+                        title="Pre-game AT-LOCK form snapshot"
+                      >
+                        Lock L5 {r.formAtLock.l5Pct != null ? `${Math.round(r.formAtLock.l5Pct)}%` : '—'} / L10 {r.formAtLock.l10Pct != null ? `${Math.round(r.formAtLock.l10Pct)}%` : '—'}
                       </span>
                     )}
                     <span className="ml-1 inline-block align-middle">

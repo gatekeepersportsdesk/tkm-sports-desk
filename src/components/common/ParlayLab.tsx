@@ -22,10 +22,10 @@ interface Props {
 }
 
 const MODE_HELP: Record<ParlayMode, string> = {
-  edge: 'Only singles that already qualified on a real two-way price (EV > 0). Needs prices entered on the desk.',
-  safe: 'REAL inputs, known availability, win probability at or above the threshold, no one-sided or heavy-juice prices.',
-  sgp: 'Every leg from one game; the dependence engine for the sport prices the correlation.',
-  cross: 'Every leg from a different game; the price is the plain product.'
+  edge: 'Only qualified Edge legs (EV > 0, model ≥60%, form ≥70% with L5 ≥60%, clear μ, max 1 leg per game).',
+  safe: 'REAL inputs, known availability, form ≥70% (L5 ≥60%), model ≥60%, clear μ, max juice limit, max 1 leg per game.',
+  sgp: 'Every leg from one game (manual / SGP sandbox); the dependence engine for the sport prices the correlation.',
+  cross: 'Every leg from a different game; requires form ≥70% (L5 ≥60%), model ≥60%, and clear μ.'
 };
 const PRESETS: { label: string; sport?: PSport; mode: ParlayMode; L: number; markets?: string[] }[] = [
   { label: 'NBA same-player points + threes', sport: 'nba', mode: 'sgp', L: 2, markets: ['pts', 'tpm'] },
@@ -55,7 +55,7 @@ const TicketCard: React.FC<{ t: ParlayTicket; action?: React.ReactNode }> = ({ t
 export const ParlayLab: React.FC<Props> = ({ sport, sportLabel, today, cardRows, pricedLegs, markets, paper, paperStatus, onExport, bettable }) => {
   const [mode, setMode] = useState<ParlayMode>('safe');
   const [L, setL] = useState(2);
-  const [rulesLocal, setRules] = useState<ParlayRules>(DEFAULT_RULES);
+  const [rulesLocal, setRules] = useState<ParlayRules>({ ...DEFAULT_RULES, minP: 0.60, requireForm: true });
   const rules = useMemo(() => ({ ...rulesLocal, bet: bettable }), [rulesLocal, bettable]);
   const [chosen, setChosen] = useState<ParlayLeg[]>([]);
   const [book, setBook] = useState('');
@@ -70,7 +70,7 @@ export const ParlayLab: React.FC<Props> = ({ sport, sportLabel, today, cardRows,
     if (showHidden) return combined;
     return combined.filter(l => (l.overOdds != null || l.underOdds != null) && l.inputs === 'REAL');
   }, [cardRows, pricedLegs, sport, today, showHidden]);
-  const suggestions = useMemo(() => suggestTickets(pool, mode, L, rules, { top: 5 }), [pool, mode, L, rules]);
+  const suggestions = useMemo(() => suggestTickets(pool, mode, L, rules, { top: 3 }), [pool, mode, L, rules]);
   const candidates = useMemo(() => pool.map(l => ({ l, why: legIssue(l, mode, rules) })).sort((a, b) => sort === 'p' ? b.l.pLean - a.l.pLean : a.l.playerName.localeCompare(b.l.playerName)), [pool, mode, rules, sort]);
   const bookN = book.trim() === '' ? null : Number(book.replace('−', '-'));
   const bookOk = bookN !== null && Number.isFinite(bookN) && Math.abs(bookN) >= 100;
@@ -124,13 +124,13 @@ export const ParlayLab: React.FC<Props> = ({ sport, sportLabel, today, cardRows,
       <div className="bg-[#121824] p-5 rounded-2xl border border-[#222d3e] space-y-3">
         <h3 className="text-sm font-bold uppercase tracking-wide text-white">Suggested {L}-leg {mode === 'sgp' ? 'same-game' : mode === 'cross' ? 'cross-game' : mode} tickets</h3>
         {suggestions.length === 0 ? (
-          <p className="text-xs text-[#556277]">No {L}-leg ticket qualifies yet among priced legs ({pool.length} priced legs with odds). Import odds on the desk to populate qualified legs.</p>
+          <p className="text-xs text-[#556277]">No {L}-leg ticket clears form ≥70% (L5 ≥60%), model ≥60%, clear μ, and game separation among {pool.length} priced leg(s).</p>
         ) : (
           <div className="grid md:grid-cols-2 gap-3">
             {suggestions.map((t, i) => <TicketCard key={t.id} t={t} action={<button onClick={() => setChosen(t.legs)} className="px-2 py-1 rounded border border-[#222d3e] text-[11px] font-mono text-cyan-300 hover:text-white cursor-pointer whitespace-nowrap">#{i + 1} · load</button>} />)}
           </div>
         )}
-        <p className="text-[10px] text-[#556277]">Ranked by modelled win probability, not by payout. Suggestions are informational for manual tickets; primary picks live on the Desk in Today&apos;s Plays.</p>
+        <p className="text-[10px] text-[#556277]">Ranked by modelled win probability among form/model-gated legs (max 1 leg per game for non-SGP). Primary plays live on the Desk in Today&apos;s Plays.</p>
       </div>
 
       <div className="bg-[#121824] p-5 rounded-2xl border border-[#222d3e] space-y-3">
@@ -153,28 +153,49 @@ export const ParlayLab: React.FC<Props> = ({ sport, sportLabel, today, cardRows,
           <h3 className="text-sm font-bold uppercase tracking-wide text-white">Eligible Candidate Legs ({pool.length})</h3>
           <div className="flex items-center gap-2 text-[11px] font-mono text-[#8b97ac]">
             <button onClick={() => setSort(sort === 'p' ? 'name' : 'p')} className="px-2 py-0.5 rounded border border-[#222d3e] hover:text-white cursor-pointer">sort: {sort === 'p' ? 'win prob' : 'name'}</button>
-            <label className="flex items-center gap-1 cursor-pointer"><input type="checkbox" checked={showHidden} onChange={e => setShowHidden(e.target.checked)} className="accent-cyan-400" />show unpriced / hypothetical legs</label>
+            <label className="flex items-center gap-1 cursor-pointer"><input type="checkbox" checked={showHidden} onChange={e => setShowHidden(e.target.checked)} className="accent-cyan-400" />show unpriced / gated-out legs</label>
           </div>
         </div>
         <div className="overflow-x-auto max-h-[420px] overflow-y-auto">
           <table className="w-full text-left text-xs font-mono">
-            <thead><tr className="border-b border-[#222d3e] text-[#8b97ac] uppercase text-[11px]"><th className="py-1.5 px-2"></th><th className="py-1.5 px-2">Player</th><th className="py-1.5 px-2">Leg</th><th className="py-1.5 px-2 text-right">μ</th><th className="py-1.5 px-2 text-right">Win prob</th><th className="py-1.5 px-2">Status</th></tr></thead>
+            <thead>
+              <tr className="border-b border-[#222d3e] text-[#8b97ac] uppercase text-[11px]">
+                <th className="py-1.5 px-2"></th>
+                <th className="py-1.5 px-2">Player</th>
+                <th className="py-1.5 px-2">Leg</th>
+                <th className="py-1.5 px-2 text-right">L5 (avg)</th>
+                <th className="py-1.5 px-2 text-right">L10 (avg)</th>
+                <th className="py-1.5 px-2 text-right">μ</th>
+                <th className="py-1.5 px-2 text-right">Win prob</th>
+                <th className="py-1.5 px-2">Status</th>
+              </tr>
+            </thead>
             <tbody>
               {candidates.filter(c => showHidden || c.why === null).slice(0, 150).map(({ l, why }) => {
                 const on = chosen.some(x => x.id === l.id);
                 const block = why ?? (on ? null : addIssue(l));
+                const l5 = l.form?.l5;
+                const l10 = l.form?.l10;
+                const l5Cell = l5 && l5.games > 0 && l5.hitRatePct != null
+                  ? `${Math.round(l5.hitRatePct)}%${l5.avgStat != null ? ` (${l5.avgStat})` : ''}`
+                  : '—';
+                const l10Cell = l10 && l10.games > 0 && l10.hitRatePct != null
+                  ? `${Math.round(l10.hitRatePct)}%${l10.avgStat != null ? ` (${l10.avgStat})` : ''}`
+                  : '—';
                 return (
                   <tr key={l.id} className={`border-b border-[#222d3e]/50 ${block && !on ? 'text-[#556277]' : 'text-white'}`}>
                     <td className="py-1 px-2"><input type="checkbox" checked={on} disabled={(!!block && !on) || (!on && chosen.length >= 6)} onChange={() => toggle(l)} className="accent-cyan-400" /></td>
                     <td className="py-1 px-2 font-bold">{l.playerName}<span className="text-[#556277] font-normal"> {l.team}v{l.opp}</span></td>
                     <td className="py-1 px-2">{l.market.toUpperCase()} {l.side} {l.line}{l.overOdds != null || l.underOdds != null ? <span className="text-[#8b97ac]"> ({l.overOdds ?? '—'}/{l.underOdds ?? '—'})</span> : null}{l.tag === 'EDGE' && <span className="ml-1 text-[9px] text-emerald-300 border border-emerald-700 rounded px-1">EDGE</span>}</td>
-                    <td className="py-1 px-2 text-right">{l.mu.toFixed(2)}</td>
+                    <td className="py-1 px-2 text-right text-slate-300 whitespace-nowrap">{l5Cell}</td>
+                    <td className="py-1 px-2 text-right text-slate-300 whitespace-nowrap">{l10Cell}</td>
+                    <td className="py-1 px-2 text-right text-sky-400">{l.mu.toFixed(2)}</td>
                     <td className="py-1 px-2 text-right text-cyan-400">{pct(l.pLean)}</td>
                     <td className="py-1 px-2 text-[#8b97ac]">{block ?? (l.src === 'ledger' ? 'priced, qualified' : 'model-only')}</td>
                   </tr>
                 );
               })}
-              {candidates.length === 0 && <tr><td colSpan={6} className="py-4 text-center text-[#556277]">No open legs. The card fills itself when the {sportLabel} slate loads before the games start.</td></tr>}
+              {candidates.length === 0 && <tr><td colSpan={8} className="py-4 text-center text-[#556277]">No open legs. The card fills itself when the {sportLabel} slate loads before the games start.</td></tr>}
             </tbody>
           </table>
         </div>

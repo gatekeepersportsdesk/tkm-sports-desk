@@ -4,6 +4,7 @@ import { MlbLedgerRow } from '../types/mlb';
 import { NbaLedgerRow } from '../types/nba';
 import { NhlLedgerRow } from '../types/nhl';
 import { NflPropSnapshot, NflBetRecord, NflActualRecord } from '../types/nfl';
+import { resolveNflSnapshotOpp } from './nflverse';
 
 export interface ReportBetRow {
   id: string;
@@ -189,7 +190,10 @@ export function nflSnapshotsToReportRows(
         date: s.timestamp ? s.timestamp.slice(0, 10) : `Wk ${s.week}`,
         player: s.player,
         team: s.team,
-        opp: '',
+        opp: (() => {
+          const o = resolveNflSnapshotOpp(s);
+          return o === 'TBD' ? '' : o;
+        })(),
         sport: 'NFL',
         market: 'REC',
         line: s.line,

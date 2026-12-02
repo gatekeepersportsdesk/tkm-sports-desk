@@ -2,6 +2,7 @@
 import { NhlSkaterProjection, NhlGameMatchup, NhlLedgerRow, NhlMarket } from '../types/nhl';
 import { CardRow, LABELS, Outcome, gradeCardRows, summarizeCard } from './card_core';
 import { NhlBoxResult } from './nhl_data';
+import { extractFormLock } from './form_gates';
 
 export const NHL_MARKETS: NhlMarket[] = ['sog', 'pts'];
 export const NHL_MARKET_LABEL: Record<NhlMarket, string> = { sog: 'Shots on goal', pts: 'Points' };
@@ -27,12 +28,15 @@ export function captureNhlCard(
       const probs = mp.probs[mp.defaultLine];
       if (!probs || !Number.isFinite(mp.mu)) continue;
       const pOver = probs.p_over / Math.max(1e-9, 1 - probs.p_push);
+      const lean: 'OVER' | 'UNDER' = pOver >= 0.5 ? 'OVER' : 'UNDER';
       const recent = m === 'sog' ? p.recentShots : p.recentPoints;
+      const formAtLock = extractFormLock(recent, mp.defaultLine, lean);
       out.push({
         id, date, capturedAt: now, gameId: String(p.gameId), market: m, playerId: p.playerId, name: p.name, team: p.team, opp: p.opp,
-        mu: mp.mu, r: mp.r, line: mp.defaultLine, lean: pOver >= 0.5 ? 'OVER' : 'UNDER', pOver,
+        mu: mp.mu, r: mp.r, line: mp.defaultLine, lean, pOver,
         pm: p.toiAvg > 0 ? p.toiAvg : null, avg: mean(recent),
-        inputs: p.inputsSource, avail: p.availability, result: null, actual: null, minutes: null, err: null
+        inputs: p.inputsSource, avail: p.availability, result: null, actual: null, minutes: null, err: null,
+        ...(formAtLock ? { formAtLock } : {})
       });
     }
   }

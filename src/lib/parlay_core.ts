@@ -19,6 +19,8 @@ import { NHL_CONFIG } from '../model/nhl_engine';
 import { GAMESIM_PARAMS } from '../model/gamesim_params';
 import { NbaMarket } from '../types/nba';
 import { BettableConfig, DEFAULT_BETTABLE, bettableIssue, juiceIssue } from './bettable';
+import { PlayerCardForm, computePlayerCardForm } from './player_card_form';
+import { evaluatePlayFormGate, formLockToCardForm } from './form_gates';
 
 export type PSport = 'nba' | 'nhl' | 'nfl' | 'mlb';
 export type ParlayMode = 'edge' | 'safe' | 'sgp' | 'cross';
@@ -51,6 +53,7 @@ export interface ParlayLeg {
   overOdds: number | null;
   underOdds: number | null;
   teamKey: string;
+  form?: PlayerCardForm | null;
   caution?: string;
 }
 
@@ -78,6 +81,8 @@ export interface ParlayRules {
   markets: string[] | null; // null = all
   /** shared bettable rules (usage floors, availability, max juice for edge tickets) */
   bet: BettableConfig;
+  /** enforce L5/L10 form >=70%, L5 >=60%, logs required, and strict μ clearance */
+  requireForm?: boolean;
 }
 export const DEFAULT_RULES: ParlayRules = { minP: 0.58, maxJuice: 115, minLegs: 2, markets: null, bet: DEFAULT_BETTABLE };
 
@@ -88,24 +93,35 @@ export const knownAvailability = (a: AvailabilityStatus) => !BLOCKED.has(a);
 
 export function legFromCard(r: CardRow, sport: PSport): ParlayLeg {
   const pLean = r.lean === 'OVER' ? r.pOver : 1 - r.pOver;
+  const lockedForm = r.formAtLock ? formLockToCardForm(r.formAtLock) : undefined;
   return {
     id: r.id, src: 'card', sport, date: r.date, gameId: String(r.gameId), playerId: r.playerId, playerName: r.name, team: r.team, opp: r.opp,
     market: r.market, side: r.lean, line: r.line, mu: r.mu, pm: r.pm, r: r.r, pLean, tag: 'NONE', inputs: r.inputs, availability: r.avail,
-    overOdds: null, underOdds: null, teamKey: `${r.gameId}|${r.team}`
+    overOdds: null, underOdds: null, teamKey: `${r.gameId}|${r.team}`,
+    ...(lockedForm ? { form: lockedForm } : {})
   };
 }
 
 /** NBA / NHL priced ledger rows (same shape): only qualifying STAB / FADE with EV > 0 at the offered price and a two-way price. */
-export function legsFromPricedLedger(rows: any[], sport: 'nba' | 'nhl', today: string, pmFor?: (playerId: number | string, market: string) => number | null): ParlayLeg[] {
+export function legsFromPricedLedger(
+  rows: any[],
+  sport: 'nba' | 'nhl',
+  today: string,
+  pmFor?: (playerId: number | string, market: string) => number | null,
+  formFor?: (playerId: number | string, market: string, line: number, side: 'OVER' | 'UNDER') => PlayerCardForm | null | undefined
+): ParlayLeg[] {
   const out: ParlayLeg[] = [];
   for (const x of rows) {
     if (!x || x.demo || x.result !== null || x.date !== today || x.tag === 'PASS' || !x.side) continue;
     if (!(typeof x.ev === 'number' && x.ev > 0) || x.overOdds == null || x.underOdds == null) continue;
     const over = x.side === 'over';
+    const side: 'OVER' | 'UNDER' = over ? 'OVER' : 'UNDER';
+    const resolvedForm = formFor ? formFor(x.playerId, x.market, x.line, side) : undefined;
     out.push({
       id: x.id, src: 'ledger', sport, date: x.date, gameId: String(x.gameId), playerId: x.playerId, playerName: x.playerName, team: x.team, opp: x.opp,
-      market: x.market, side: over ? 'OVER' : 'UNDER', line: x.line, mu: x.modelMu, pm: pmFor?.(x.playerId, x.market) ?? null, r: x.r, pLean: over ? x.probOver : 1 - x.probOver, tag: 'EDGE',
-      inputs: x.inputsSource, availability: x.availability, overOdds: x.overOdds, underOdds: x.underOdds, teamKey: `${x.gameId}|${x.team}`
+      market: x.market, side, line: x.line, mu: x.modelMu, pm: pmFor?.(x.playerId, x.market) ?? null, r: x.r, pLean: over ? x.probOver : 1 - x.probOver, tag: 'EDGE',
+      inputs: x.inputsSource, availability: x.availability, overOdds: x.overOdds, underOdds: x.underOdds, teamKey: `${x.gameId}|${x.team}`,
+      ...(resolvedForm !== undefined ? { form: resolvedForm } : {})
     });
   }
   return out;
@@ -124,15 +140,33 @@ export function legIssue(l: ParlayLeg, mode: ParlayMode, rules: ParlayRules): st
   }
   if (mode === 'edge') {
     if (l.tag !== 'EDGE') return 'no qualified priced single (needs a real two-way price and EV > 0)';
+    if (l.pLean < 0.60 - 1e-9) return `model probability ${(l.pLean * 100).toFixed(0)}% is below 60%`;
     const j = juiceIssue(l.side === 'OVER' ? l.overOdds : l.underOdds, rules.bet);
     if (j) return j;
   }
   if (mode === 'safe') {
-    if (l.pLean < rules.minP) return `win probability ${(l.pLean * 100).toFixed(0)}% is below ${(rules.minP * 100).toFixed(0)}%`;
+    if (l.pLean < rules.minP - 1e-9) return `win probability ${(l.pLean * 100).toFixed(0)}% is below ${(rules.minP * 100).toFixed(0)}%`;
     const one = (l.overOdds == null) !== (l.underOdds == null);
     if (one) return 'one-sided price';
     const chosen = l.side === 'OVER' ? l.overOdds : l.underOdds;
     if (chosen != null && chosen < -rules.maxJuice) return `priced ${chosen}: juice above ${rules.maxJuice}`;
+  }
+  if (rules.requireForm && (mode === 'cross' || mode === 'sgp')) {
+    if (l.pLean < rules.minP - 1e-9) return `win probability ${(l.pLean * 100).toFixed(0)}% is below ${(rules.minP * 100).toFixed(0)}%`;
+    if (l.overOdds == null && l.underOdds == null) return 'no posted odds';
+  }
+  if (rules.requireForm || l.form !== undefined) {
+    const gate = evaluatePlayFormGate({
+      form: l.form,
+      mu: l.mu,
+      line: l.line,
+      side: l.side,
+      formFloor: 70,
+      minL5Floor: 60,
+      enforceForm: true,
+      strictMu: true
+    });
+    if (!gate.passed) return gate.reason || 'failed form gate';
   }
   return null;
 }
@@ -158,7 +192,14 @@ export function legsFromNflSnapshots(snaps: any[], today: string): ParlayLeg[] {
     const availability = s.availability || 'UNKNOWN';
     const season = s.season ?? 0;
     const week = s.week ?? 0;
-    const gameId = String(s.gameKey || `${season}-${week}-${s.team}`);
+    const cleanOpp = s.opp && !/^\d{4}-w?\d{1,2}-/i.test(String(s.opp)) ? String(s.opp) : 'TBD';
+    const rawKey = String(s.gameKey || '').trim();
+    const gameId = rawKey && !/^\d{4}-w?\d{1,2}-/i.test(rawKey)
+      ? rawKey
+      : `${s.team}_${cleanOpp}`;
+    const form = Array.isArray((s as any).recentReceptions) && (s as any).recentReceptions.length > 0
+      ? computePlayerCardForm((s as any).recentReceptions, Number(s.line), side)
+      : undefined;
     out.push({
       id: `${season}-${week}:rec:${playerId}:${side}:${s.line}`,
       src: 'ledger',
@@ -168,7 +209,7 @@ export function legsFromNflSnapshots(snaps: any[], today: string): ParlayLeg[] {
       playerId,
       playerName: s.player,
       team: s.team,
-      opp: '',
+      opp: cleanOpp === 'TBD' ? '' : cleanOpp,
       market: 'rec',
       side,
       line: Number(s.line),
@@ -182,6 +223,7 @@ export function legsFromNflSnapshots(snaps: any[], today: string): ParlayLeg[] {
       overOdds,
       underOdds,
       teamKey: `${season}-${week}|${s.team}`,
+      ...(form ? { form } : {})
     });
   }
   return out;
@@ -331,7 +373,16 @@ export function suggestTickets(pool: ParlayLeg[], mode: ParlayMode, L: number, r
       if (items.length >= L) cands.push(...combos(items, L, cap / 4, c => ticketConflict(c, 'sgp') === null || c.length < L && !c.some((x, i) => c.some((y, j) => i < j && x.playerId === y.playerId && x.market === y.market))));
     }
   } else {
-    cands.push(...combos(legs.slice(0, 40), L, cap, c => (mode === 'cross' ? new Set(c.map(x => x.gameId)).size === c.length : true) && !c.some((x, i) => c.some((y, j) => i < j && x.playerId === y.playerId && x.market === y.market))));
+    cands.push(
+      ...combos(
+        legs.slice(0, 40),
+        L,
+        cap,
+        c =>
+          new Set(c.map(x => x.gameId)).size === c.length &&
+          !c.some((x, i) => c.some((y, j) => i < j && x.playerId === y.playerId && x.market === y.market))
+      )
+    );
   }
   const valid = cands.filter(c => ticketConflict(c, mode) === null);
   valid.sort((a, b) => b.reduce((s, l) => s * l.pLean, 1) - a.reduce((s, l) => s * l.pLean, 1));
@@ -358,18 +409,18 @@ export interface PaperTicket {
 }
 export type LegState = 'HIT' | 'MISS' | 'PUSH' | 'VOID' | null;
 
-/** Deterministic daily tickets from pre-game information only (leg probabilities at capture time). A fixed menu, three per slot at most, disjoint legs. */
+/** Deterministic daily tickets from pre-game information only (leg probabilities at capture time). Cross-game focus, max two per slot, disjoint legs. */
 export const PAPER_MENU: { mode: ParlayMode; L: number }[] = [
-  { mode: 'safe', L: 2 }, { mode: 'cross', L: 3 }, { mode: 'sgp', L: 2 }, { mode: 'edge', L: 2 }
+  { mode: 'safe', L: 2 }, { mode: 'cross', L: 3 }, { mode: 'edge', L: 2 }
 ];
 export function paperTicketsFor(sport: PSport, pool: ParlayLeg[], existing: PaperTicket[], date: string, rules: ParlayRules = DEFAULT_RULES): PaperTicket[] {
   const out: PaperTicket[] = [];
   for (const { mode, L } of PAPER_MENU) {
     // slots already filled today for this menu item, and the legs they use (a later build must not reuse them)
     const mine = existing.filter(t => t.date === date && t.sport === sport && t.mode === mode && t.L === L);
-    if (mine.length >= 3) continue;
+    if (mine.length >= 2) continue;
     const used = new Set(mine.flatMap(t => t.legs.map(l => l.id)));
-    const sug = suggestTickets(pool.filter(l => !used.has(l.id)), mode, L, rules, { top: 3 - mine.length, disjoint: true, sims: 8000 });
+    const sug = suggestTickets(pool.filter(l => !used.has(l.id)), mode, L, rules, { top: 2 - mine.length, disjoint: true, sims: 8000 });
     sug.forEach((t, k) => {
       out.push({ id: `${date}:${sport}:${mode}${L}:${mine.length + k}`, date, sport, mode, L, jointP: t.jointP, indepP: t.indepP, correlated: t.correlated, result: null,
         legs: t.legs.map(l => ({ id: l.id, src: l.src, name: l.playerName, market: l.market, side: l.side, line: l.line, pLean: l.pLean, gameId: l.gameId })) });

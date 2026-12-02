@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ParlayLeg, ParlayRules, DEFAULT_RULES, legIssue, ticketConflict, priceTicket, suggestTickets, gradePaperTickets, summarizePaper, paperTicketsFor, legFromCard, legsFromPricedLedger, PaperTicket } from './parlay_core.ts';
 import { CardRow, summarizeCard } from './card_core.ts';
+import { computePlayerCardForm } from './player_card_form.ts';
 
 const leg = (o: Partial<ParlayLeg> = {}): ParlayLeg => ({
   id: 'a', src: 'card', sport: 'nba', date: '2026-10-29', gameId: 'G1', playerId: 1, playerName: 'A', team: 'BOS', opp: 'NY', market: 'pts', side: 'OVER',
@@ -124,3 +125,32 @@ test('baselines: model win rate and both baselines come from the same decided ro
   assert.equal(s.decided, 5); assert.equal(s.hits, 3);
   assert.ok(Math.abs(s.winRate! - 0.6) < 1e-12 && Math.abs(s.alwaysUnder! - 0.6) < 1e-12 && Math.abs(s.alwaysOver! - 0.4) < 1e-12);
 });
+
+test('tightened parlay gates: requireForm rejects L5 < 60% and soft μ, edge requires >=60%, non-SGP enforces max 1 leg/game', () => {
+  const strictRules: ParlayRules = { ...DEFAULT_RULES, minP: 0.60, requireForm: true };
+  const strongForm = computePlayerCardForm([28, 27, 30, 26, 29, 25, 28, 27, 26, 29], 24.5, 'OVER'); // 100%
+  const coldL5Form = computePlayerCardForm([18, 20, 26, 19, 27, 30, 28, 29, 27, 26], 24.5, 'OVER'); // L5=40%, L10=70%
+
+  assert.match(legIssue(leg({ pLean: 0.65, overOdds: -110, underOdds: -110, mu: 26.0 }), 'safe', strictRules)!, /No form logs/);
+  assert.match(legIssue(leg({ pLean: 0.65, overOdds: -110, underOdds: -110, mu: 26.0, form: coldL5Form }), 'safe', strictRules)!, /L5 40% < 60%/);
+  assert.match(legIssue(leg({ pLean: 0.65, overOdds: -110, underOdds: -110, mu: 24.6, form: strongForm }), 'safe', strictRules)!, /Soft μ/);
+  assert.match(legIssue(leg({ pLean: 0.58, tag: 'EDGE', overOdds: -110, underOdds: -110, mu: 26.0, form: strongForm }), 'edge', strictRules)!, /below 60%/);
+  assert.equal(legIssue(leg({ pLean: 0.65, overOdds: -110, underOdds: -110, mu: 26.0, form: strongForm }), 'safe', strictRules), null);
+
+  // Two qualified legs in the SAME game G1 cannot auto-suggest under 'safe' mode (max 1 leg per game)
+  const sameGamePool = [
+    leg({ id: 'g1a', gameId: 'G1', playerId: 1, pLean: 0.70, overOdds: -110, underOdds: -110, mu: 26.0, form: strongForm, teamKey: 'G1|BOS' }),
+    leg({ id: 'g1b', gameId: 'G1', playerId: 2, pLean: 0.68, overOdds: -110, underOdds: -110, mu: 26.0, form: strongForm, teamKey: 'G1|BOS' })
+  ];
+  assert.equal(suggestTickets(sameGamePool, 'safe', 2, strictRules).length, 0);
+
+  // One leg from G1 + one leg from G2 cleanly forms a cross-game safe ticket
+  const splitGamePool = [
+    sameGamePool[0],
+    leg({ id: 'g2a', gameId: 'G2', playerId: 3, pLean: 0.67, overOdds: -110, underOdds: -110, mu: 26.0, form: strongForm, teamKey: 'G2|MIA' })
+  ];
+  const res = suggestTickets(splitGamePool, 'safe', 2, strictRules);
+  assert.equal(res.length, 1);
+  assert.equal(new Set(res[0].legs.map(l => l.gameId)).size, 2);
+});
+

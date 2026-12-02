@@ -3,10 +3,10 @@ import { NbaMarket, NBA_MARKETS, NbaOddsEntry, NbaPlayerProjection, NbaSettings,
 import { NbaMatchup, NbaOddsMap, evalNbaRow } from '../../lib/nba_board';
 import { NbaPlayerRow } from './NbaPlayerRow';
 import { Calendar, Search, X, Zap, ChevronDown, ChevronLeft, ChevronRight, RotateCw } from 'lucide-react';
-import { BettableConfig, bestLine } from '../../lib/bettable';
+import { BettableConfig, bestLine, getPotdGateConfig } from '../../lib/bettable';
 import { rankDeskRows, DeskSortOption, DESK_SORT_LABELS, formSampleFromLogs } from '../../lib/desk_rank';
 import { getNbaMarketVariance, MarketVarianceInfo } from '../../lib/market_variance';
-import { getNbaPickOfTheDay } from '../../lib/pick_of_the_day';
+import { getNbaPickOfTheDay, hasOddsImport } from '../../lib/pick_of_the_day';
 import { PickOfTheDayCard } from '../common/PickOfTheDayCard';
 import { TodaysPlaysSection, DeskPlayItem } from '../common/TodaysPlaysSection';
 import { CardRow } from '../../lib/card_core';
@@ -85,6 +85,10 @@ export const NbaDesk: React.FC<Props> = ({
         return { hasMarket: d.hasMarket, evOver: d.evOver, evUnder: d.evUnder, edgeOver: d.edgeOver, edgeUnder: d.edgeUnder, pOver: r.pOver, pUnder: r.pUnder };
       },
       mu: p => p.markets[market].mu, pm: p => p.markets[market].pm, inputs: p => p.inputsSource, availability: p => p.availability,
+      sideOf: (p, l) => {
+        const d = evalNbaRow(p, market, l, entryFor(market, p.playerId, l), settings).decision;
+        return d.tag === 'FADE' ? 'under' : 'over';
+      },
       formOf: (p, l, side) => {
         if (!p.recentLogs || p.recentLogs.length === 0) return null;
         return formSampleFromLogs(p.recentLogs.map(g => g.counts[market]).reverse(), l, side);
@@ -124,7 +128,8 @@ export const NbaDesk: React.FC<Props> = ({
     return Array.from(varianceMap.values()).filter(v => v.isHighVariance).length;
   }, [varianceMap]);
 
-  // Pick of the Day: Highest EV bettable play across all slate markets (stable per date)
+  // Pick of the Day (Rule B): EV-ranked among Form >=70%, Model >=60% gated plays across all NBA markets
+  const potdCfg = getPotdGateConfig(bet);
   const pickOfTheDay = useMemo(() => {
     return getNbaPickOfTheDay(projections, oddsMap, settings, bet, date);
   }, [projections, oddsMap, settings, bet, date]);
@@ -413,7 +418,15 @@ export const NbaDesk: React.FC<Props> = ({
       </div>
 
       {/* Pick of the Day (NBA Props) */}
-      <PickOfTheDayCard pick={pickOfTheDay} sportLabel="NBA Props" />
+      <PickOfTheDayCard
+        pick={pickOfTheDay}
+        sportLabel="NBA Props"
+        hasImportedOdds={hasOddsImport('nba', date) || todaysPlays.some(p => p.hasMarket !== false && p.odds != null)}
+        formFloor={potdCfg.formFloor}
+        modelFloorPct={potdCfg.modelFloorPct}
+        requireForm={potdCfg.requireForm}
+        requireModelFloor={potdCfg.requireModelFloor}
+      />
 
       {/* Today's Plays (Multi-Market NBA Props) */}
       <TodaysPlaysSection
@@ -478,6 +491,11 @@ export const NbaDesk: React.FC<Props> = ({
             <span className="text-[10px] font-mono text-cyan-300 px-1.5" title="Active desk sort mode">
               Active: <strong>{DESK_SORT_LABELS[sortBy]}</strong>
             </span>
+            {sortBy === 'process' && (
+              <span className="text-[10px] font-mono text-emerald-300/90 px-1.5">
+                Form &ge;70% first, then by Process score
+              </span>
+            )}
           </div>
         </div>
 

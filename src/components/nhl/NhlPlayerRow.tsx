@@ -6,6 +6,7 @@ import { NhlPlayerDrawer } from './NhlPlayerDrawer';
 import { ChevronDown, ChevronUp, Crown } from 'lucide-react';
 import { MarketVarianceInfo, getNhlMarketVariance } from '../../lib/market_variance';
 import { MarketVarianceBadge } from '../common/MarketVarianceBadge';
+import { formatContextAdjustmentChip } from '../../lib/nhl_context_priors';
 import { computePlayerCardForm, getEdgeColorClass } from '../../lib/player_card_form';
 import { PlayerFormRow } from '../common/PlayerFormRow';
 
@@ -91,9 +92,9 @@ export const NhlPlayerRow: React.FC<Props> = ({
                     ? 'bg-cyan-950/80 text-cyan-300 border-cyan-700'
                     : 'bg-rose-950/80 text-rose-300 border-rose-700'
                 }`}
-                title={`Context prior adjustment: ${ca.label} (${ca.impactPct > 0 ? '+' : ''}${Math.round(ca.impactPct * 100)}%)`}
+                title={`Context prior adjustment: ${formatContextAdjustmentChip(ca)}`}
               >
-                {ca.label} {ca.impactPct > 0 ? '+' : ''}{Math.round(ca.impactPct * 100)}%
+                {formatContextAdjustmentChip(ca)}
               </span>
             ))}
             {flags.map(f => (

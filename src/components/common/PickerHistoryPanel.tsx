@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { Crown, Flame, ShieldCheck, AlertCircle, CheckCircle2, XCircle, Clock, HelpCircle, Download, FileSpreadsheet } from 'lucide-react';
+import { Crown, Flame, ShieldCheck, AlertCircle, CheckCircle2, XCircle, Clock, HelpCircle, Download, FileSpreadsheet, RefreshCw } from 'lucide-react';
 import {
   getPickerPerformance,
   getPickerPlaysForInspection,
@@ -8,9 +8,14 @@ import {
   exportPickerFullDatasetCsv,
   exportPickerGameByGameCsv,
   normalizeMarketKey,
+  sweepPendingPickerGrades,
+  getLastSweepMeta,
+  countPendingPickerPlays,
+  LastSweepMeta,
   InspectedPickerPlay
 } from '../../lib/picker_grading';
 import { fmtAmerican } from '../../lib/odds';
+import { getTodayIsoDate } from '../../lib/dates';
 
 interface Props {
   sport: 'nhl' | 'nba';
@@ -25,11 +30,16 @@ export const PickerHistoryPanel: React.FC<Props> = ({ sport, sportLabel }) => {
   const [potdOnly, setPotdOnly] = useState<boolean>(false);
   const [viewMode, setViewMode] = useState<'plays' | 'gbg'>('plays');
   const [refreshNonce, setRefreshNonce] = useState<number>(0);
+  const [sweepBusy, setSweepBusy] = useState<boolean>(false);
+  const [lastSweep, setLastSweep] = useState<LastSweepMeta | null>(() => getLastSweepMeta());
 
-  const todayIso = useMemo(() => new Date().toISOString().slice(0, 10), []);
+  const todayIso = useMemo(() => getTodayIsoDate(), []);
 
   useEffect(() => {
-    const onGraded = () => setRefreshNonce(n => n + 1);
+    const onGraded = () => {
+      setRefreshNonce(n => n + 1);
+      setLastSweep(getLastSweepMeta());
+    };
     window.addEventListener('gatekeep_picker_graded', onGraded);
     window.addEventListener('gatekeep_odds_imported', onGraded);
     return () => {
@@ -65,6 +75,21 @@ export const PickerHistoryPanel: React.FC<Props> = ({ sport, sportLabel }) => {
   const rollups = useMemo(() => {
     return getSeededGameByGameRollups(sport);
   }, [sport, refreshNonce]);
+
+  const liveStillPendingAll = useMemo(() => {
+    return countPendingPickerPlays(undefined, todayIso);
+  }, [todayIso, refreshNonce]);
+
+  const handleForceSweep = async () => {
+    setSweepBusy(true);
+    try {
+      await sweepPendingPickerGrades({ force: true, manual: true });
+      setLastSweep(getLastSweepMeta());
+      setRefreshNonce(n => n + 1);
+    } finally {
+      setSweepBusy(false);
+    }
+  };
 
   return (
     <div className="bg-[#121824] p-5 rounded-2xl border border-[#222d3e] space-y-4 font-mono">
@@ -108,6 +133,15 @@ export const PickerHistoryPanel: React.FC<Props> = ({ sport, sportLabel }) => {
           </div>
 
           <button
+            onClick={handleForceSweep}
+            disabled={sweepBusy}
+            className="px-2.5 py-1 rounded-lg bg-emerald-950 hover:bg-emerald-900 border border-emerald-500 text-emerald-300 text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            title="Force full pending sweep across all historical dates (refresh=1)"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${sweepBusy ? 'animate-spin' : ''}`} />
+            <span>{sweepBusy ? 'Sweeping…' : 'Grade all pending (force)'}</span>
+          </button>
+          <button
             onClick={() => {
               const csv = exportPickerGameByGameCsv(sport, scope, todayIso);
               downloadPickerExport(`gatekeep_${sport}_picker_gbg_${scope}_${todayIso}.csv`, csv);
@@ -129,6 +163,47 @@ export const PickerHistoryPanel: React.FC<Props> = ({ sport, sportLabel }) => {
           </button>
         </div>
       </div>
+
+      {/* Honest Sweep Status & Per-Date Diagnostics */}
+      {(lastSweep || liveStillPendingAll > 0) && (
+        <div className="bg-[#0b0f14] px-3 py-2 rounded-xl border border-[#222d3e] text-[11px] space-y-1">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[#8b97ac]">
+            <div>
+              {lastSweep ? (
+                <>
+                  Last sweep: <span className="text-cyan-300 font-bold">{new Date(lastSweep.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+                  {' · '}graded <span className="text-emerald-300 font-bold">{lastSweep.totalGraded}</span>
+                  {' · '}still pending <span className={`font-bold ${liveStillPendingAll > 0 ? 'text-amber-300' : 'text-emerald-300'}`}>{liveStillPendingAll}</span>
+                  {' · '}dates: [{(lastSweep.dates || []).slice(0, 6).join(', ')}{(lastSweep.dates?.length || 0) > 6 ? `, +${lastSweep.dates.length - 6}` : ''}]
+                  {lastSweep.dateSkewCopies > 0 && (
+                    <span className="text-sky-300"> · dupe backfill {lastSweep.dateSkewCopies}</span>
+                  )}
+                </>
+              ) : (
+                <>
+                  Pending backlog: <span className="text-amber-300 font-bold">{liveStillPendingAll}</span> undecided play(s) awaiting sweep
+                </>
+              )}
+            </div>
+            {liveStillPendingAll === 0 && lastSweep && (
+              <span className="text-emerald-400 font-bold">all settled</span>
+            )}
+          </div>
+          {lastSweep?.perDate && lastSweep.perDate.some(d => d.sport === sport && (d.stillPending > 0 || d.graded > 0 || d.voided > 0 || d.dateSkewCopies > 0)) && (
+            <div className="flex flex-wrap gap-2 text-[10px] text-[#6b798e]">
+              {lastSweep.perDate
+                .filter(d => d.sport === sport && (d.stillPending > 0 || d.graded > 0 || d.voided > 0 || d.dateSkewCopies > 0))
+                .slice(0, 6)
+                .map(d => (
+                  <span key={`${d.sport}_${d.date}`} className="px-1.5 py-0.5 rounded bg-[#121824] border border-[#1d2738]">
+                    {d.date}: sched {d.scheduleGames} · boxes {d.finalBoxes} · graded {d.graded} · void {d.voided} · pending {d.stillPending}
+                    {d.dateSkewCopies > 0 ? ` · skew-copy ${d.dateSkewCopies}` : ''}
+                  </span>
+                ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Exclusive Bucket + POTD KPI Row */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
@@ -325,6 +400,14 @@ export const PickerHistoryPanel: React.FC<Props> = ({ sport, sportLabel }) => {
                   {p.isEdge && <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-emerald-950 text-emerald-300 border border-emerald-700">EDGE</span>}
                   {!p.isEdge && p.isSafe && <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-cyan-950 text-cyan-300 border border-cyan-700">SAFE</span>}
                   {p.isAvoid && <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-rose-950 text-rose-300 border border-rose-700">AVOID</span>}
+                  {(p.formL5Pct != null || p.formL10Pct != null) && (
+                    <span
+                      className="px-1.5 py-0.5 rounded text-[9px] bg-[#182232] text-slate-300 border border-[#222d3e]"
+                      title="Pre-game AT-LOCK form snapshot"
+                    >
+                      Lock {p.formL5Pct != null ? `L5 ${Math.round(p.formL5Pct)}%` : 'L5 —'} / {p.formL10Pct != null ? `L10 ${Math.round(p.formL10Pct)}%` : 'L10 —'}
+                    </span>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-2.5 shrink-0 flex-wrap justify-end">

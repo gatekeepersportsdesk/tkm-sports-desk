@@ -146,92 +146,7 @@ export const NFL_PLAYERS: Record<string, NflPlayerStats> = {
   "Darius Slayton": { name: "Darius Slayton", pos: "WR", team: "NYG", route_pct: 0.7500, season_tprr: 0.2000, prior_tprr: 0.1900, routes: 120.0, targets: 24, receptions: 16, games: 5, season_avg: 3.20, ratio: 0.9915, source: 'seed', asOfWeek: 5 }
 };
 
-export const NFL_GAMES: Record<string, NflGameContext> = {
-  "2026-6-CHI@ATL": {
-    id: "2026-6-CHI@ATL",
-    season: 2026,
-    week: 6,
-    day: "Monday",
-    kickoff: "Mon 8:15 PM EDT",
-    away: "CHI",
-    home: "ATL",
-    spread_home: -2.5,
-    implied_total_home: 24.5,
-    spread_away: 2.5,
-    implied_total_away: 22.0,
-    hasLine: false
-  },
-  "2026-6-SEA@DEN": {
-    id: "2026-6-SEA@DEN",
-    season: 2026,
-    week: 6,
-    day: "Thursday",
-    kickoff: "Thu 8:15 PM EDT",
-    away: "SEA",
-    home: "DEN",
-    spread_home: 3.0,
-    implied_total_home: 19.25,
-    spread_away: -3.0,
-    implied_total_away: 22.25,
-    hasLine: false
-  },
-  "2026-6-KC@LAC": {
-    id: "2026-6-KC@LAC",
-    season: 2026,
-    week: 6,
-    day: "Sunday",
-    kickoff: "Sun 4:25 PM EDT",
-    away: "KC",
-    home: "LAC",
-    spread_home: 2.5,
-    implied_total_home: 21.75,
-    spread_away: -2.5,
-    implied_total_away: 24.25,
-    hasLine: false
-  },
-  "2026-6-DET@GB": {
-    id: "2026-6-DET@GB",
-    season: 2026,
-    week: 6,
-    day: "Sunday",
-    kickoff: "Sun 1:00 PM EDT",
-    away: "DET",
-    home: "GB",
-    spread_home: 1.5,
-    implied_total_home: 23.5,
-    spread_away: -1.5,
-    implied_total_away: 25.0,
-    hasLine: false
-  },
-  "2026-6-DAL@PHI": {
-    id: "2026-6-DAL@PHI",
-    season: 2026,
-    week: 6,
-    day: "Sunday",
-    kickoff: "Sun 4:25 PM EDT",
-    away: "DAL",
-    home: "PHI",
-    spread_home: -3.5,
-    implied_total_home: 26.0,
-    spread_away: 3.5,
-    implied_total_away: 22.5,
-    hasLine: false
-  },
-  "2026-6-BAL@CIN": {
-    id: "2026-6-BAL@CIN",
-    season: 2026,
-    week: 6,
-    day: "Sunday",
-    kickoff: "Sun 1:00 PM EDT",
-    away: "BAL",
-    home: "CIN",
-    spread_home: 1.0,
-    implied_total_home: 24.0,
-    spread_away: -1.0,
-    implied_total_away: 25.0,
-    hasLine: false
-  }
-};
+export const NFL_GAMES: Record<string, NflGameContext> = {};
 
 /**
  * Only live nflverse inputs are REAL, and only while they are current.
@@ -349,6 +264,7 @@ export function calculateNflSnapshotFromInputs(
     player: pData.name,
     pos: pData.pos,
     team: pData.team,
+    opp: pData.team === game.home ? game.away : game.home,
     gameKey: game.id,
     line,
     overOdds,
@@ -380,7 +296,8 @@ export function calculateNflSnapshotFromInputs(
     cardReason: gated.reason,
     oddsOffered: priced.oddsOffered,
     availability,
-    inputsSource
+    inputsSource,
+    ...(Array.isArray(pData.recentReceptions) ? { recentReceptions: pData.recentReceptions } : {})
   };
 }
 

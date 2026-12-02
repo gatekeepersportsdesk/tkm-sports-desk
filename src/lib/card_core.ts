@@ -15,6 +15,8 @@ import { AvailabilityStatus, InputsSource } from './availability';
 import { gradeActual, nbinomPmf } from '../model/nhl_engine';
 import { discretePit, pitCoverage, hashUnit } from '../model/calibration';
 
+import { FrozenFormLock } from './form_gates';
+
 export interface CardRow {
   id: string;
   date: string;
@@ -49,6 +51,8 @@ export interface CardRow {
   /** NFL only: needed to fetch the week's official grades */
   season?: number;
   week?: number;
+  /** Pre-game AT-LOCK form metrics frozen at capture time */
+  formAtLock?: FrozenFormLock;
 }
 
 export type Outcome =

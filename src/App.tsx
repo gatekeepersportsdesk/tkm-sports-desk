@@ -7,10 +7,10 @@ import { NflDesk } from './components/nfl/NflDesk';
 import { NflScoreboard } from './components/nfl/NflScoreboard';
 import { NflImportModal } from './components/nfl/NflImportModal';
 import { NflGradeModal } from './components/nfl/NflGradeModal';
-import { generateInitialNflSnapshots, NFL_PLAYERS, NFL_GAMES } from './data/nfl_seed';
+import { generateInitialNflSnapshots, NFL_PLAYERS } from './data/nfl_seed';
 import { parseOdds, applyGameCap } from './model/nfl_engine';
 import { importNflLines, NflImportContext } from './lib/nfl_import';
-import { normalizePlayerName } from './lib/nflverse';
+import { normalizePlayerName, sanitizeNflSnapshots } from './lib/nflverse';
 import { NflPropSnapshot, NflActualRecord, NflBetRecord, NflGameContext, NflPlayerStats } from './types/nfl';
 
 // MLB components & data
@@ -59,7 +59,7 @@ import { captureNflCard, gradeNflCard, nflEdgeKeys, nflPendingWeeks, summarizeNf
 import { captureMlbCard, gradeMlbCard, mlbEdgeKeys, mlbNotStarted, summarizeMlbCard, MlbPrediction, MLB_MARKET_LABEL } from './lib/mlb_card';
 import { ParlayLab } from './components/common/ParlayLab';
 import { recordOddsImport } from './lib/pick_of_the_day';
-import { getStoredDates, getDailyPickerSnapshot, gradePickerWithCardRows, gradeNbaPickerWithBoxLines, sweepPendingPickerGrades, loadPickerSeedClient } from './lib/picker_grading';
+import { getStoredDates, getDailyPickerSnapshot, gradePickerWithCardRows, gradeNbaPickerWithBoxLines, gradeNflPickerWithGradesPayload, sweepPendingPickerGrades, loadPickerSeedClient } from './lib/picker_grading';
 import { BettableSettings } from './components/common/BettableSettings';
 import { DisplaySettingsProvider } from './components/common/DisplaySettingsContext';
 import { loadDisplayConfig } from './lib/display_settings';
@@ -69,7 +69,8 @@ import { planApply, mergeOddsMap, Plan, PostedLine } from './lib/odds_ingest';
 import { parseOdds as parseOddsFn } from './lib/odds';
 import { priceLine } from './model/nhl_engine';
 import { BaselineStrip } from './components/common/BaselineStrip';
-import { ParlayLeg, PaperTicket, PSport, legFromCard, legsFromPricedLedger, legsFromNflSnapshots, paperTicketsFor, gradePaperTickets, LegState, buildPool } from './lib/parlay_core';
+import { ParlayLeg, PaperTicket, PSport, DEFAULT_RULES, legFromCard, legsFromPricedLedger, legsFromNflSnapshots, paperTicketsFor, gradePaperTickets, LegState, buildPool } from './lib/parlay_core';
+import { computePlayerCardForm } from './lib/player_card_form';
 import type { CardRow } from './lib/card_core';
 import type { NflGradesPayload } from './lib/live_nfl';
 import { installSessionDiagnostics, LoadDiagnosis, installScrollRestore } from './lib/session_diag';
@@ -113,7 +114,11 @@ export default function App() {
     Promise.all([loadNhlContextPriorsClient(), loadNhl2026PriorsClient()])
       .then(() => setPriorsVersion(v => v + 1))
       .catch(() => {});
-    loadPickerSeedClient();
+    void loadPickerSeedClient()
+      .catch(() => 0)
+      .finally(() => {
+        void sweepPendingPickerGrades();
+      });
   }, []);
 
   // Personal Bet Log state (separate from automated daily cards)
@@ -181,7 +186,7 @@ export default function App() {
   /* =========================================================================
      LIVE AUTO-PULLED SCHEDULES STATE
      ========================================================================= */
-  const [nflLiveGames, setNflLiveGames] = useState<Record<string, NflGameContext>>(NFL_GAMES);
+  const [nflLiveGames, setNflLiveGames] = useState<Record<string, NflGameContext>>({});
   const [nflLiveRosters, setNflLiveRosters] = useState<Record<string, NflPlayerStats[]>>({});
   const [nflInjuries, setNflInjuries] = useState<NflImportContext['injuries']>({});
   const [nflInjuriesAvailable, setNflInjuriesAvailable] = useState(false);
@@ -199,15 +204,17 @@ export default function App() {
   const [scheduleStatusText, setScheduleStatusText] = useState("Auto-synced today's games");
 
   /** nflverse slate: games + lines, receivers with walk-forward inputs, injury report. */
-  const loadNflSlate = async (): Promise<number> => {
+  const loadNflSlate = async (manual = false): Promise<number> => {
     setNflRosterStatus('loading NFL slate from nflverse…');
-    const slate = await fetchNflSlate();
+    const slate = await fetchNflSlate({ refresh: manual });
     if (!slate) {
       setNflRosterStatus('nflverse slate unavailable — nothing is priced from guesses; rows stay model-only/ESTIMATED');
       return 0;
     }
     const players = slate.receivers || {};
-    setNflLiveGames(gamesById(slate.games));
+    const realGames = gamesById(slate.games);
+    setNflLiveGames(realGames);
+    setNflSnapshots(prev => sanitizeNflSnapshots(prev, realGames));
     setNflLiveRosters(players);
     setNflInjuries(slate.injuries || {});
     setNflInjuriesAvailable(Boolean(slate.injuriesAvailable));
@@ -221,12 +228,12 @@ export default function App() {
     return slate.games.length;
   };
 
-  const refreshAllSchedules = async () => {
+  const refreshAllSchedules = async (manual = false) => {
     setIsLoadingSchedule(true);
     setScheduleStatusText("Auto-pulling today's games from sports feeds...");
     try {
       const [nflN, mlb] = await Promise.all([
-        loadNflSlate(),
+        loadNflSlate(manual),
         fetchLiveMlbGames()
       ]);
       setMlbLiveGames(mlb || []); // empty official day → empty board, not seed
@@ -234,6 +241,9 @@ export default function App() {
         ? 'No MLB games on the official schedule for today (or the schedule feed is unreachable) — nothing is shown or priced.'
         : `MLB slate: ${mlb.length} game(s) · ${mlb.filter(g => g.confirmed).length} with posted lineups`);
       setScheduleStatusText(`Live games updated: ${nflN} NFL, ${mlb?.length || 0} MLB (NHL loads from its own tab date)`);
+      if (manual) {
+        void sweepPendingPickerGrades({ force: true, manual: true });
+      }
     } catch (e: any) {
       console.warn('Schedule sync warning:', e);
       setScheduleStatusText("Active game slate ready");
@@ -244,7 +254,7 @@ export default function App() {
 
   // Auto-pull live games on load
   useEffect(() => {
-    refreshAllSchedules();
+    refreshAllSchedules(false);
   }, []);
 
   /* =========================================================================
@@ -253,7 +263,7 @@ export default function App() {
   const [nflSnapshots, setNflSnapshots] = useState<NflPropSnapshot[]>(() => {
     try {
       const saved = localStorage.getItem('gatekeep_nfl_snapshots_v15');
-      if (saved) return JSON.parse(saved);
+      if (saved) return sanitizeNflSnapshots(JSON.parse(saved));
     } catch (e) {
       console.error(e);
     }
@@ -358,8 +368,9 @@ export default function App() {
     let graded = 0, pending = 0, unavailable = 0;
     for (const sw of weeks) {
       const [season, week] = sw.split('-').map(Number);
-      const g = await fetchNflGrades(season, week);
+      const g = await fetchNflGrades(season, week, true);
       if (!g) { unavailable++; continue; }
+      gradeNflPickerWithGradesPayload(g);
       const finals = new Set(g.finalTeams);
       nflSnapshots.filter(s => s.season === season && s.week === week && s.hasMarket !== false).forEach(s => {
         if (!finals.has(s.team)) { pending++; return; }
@@ -731,7 +742,7 @@ export default function App() {
     const pendingIds = Array.from(new Set(nhlLedger.filter(r => r.result === null && !r.demo).map(r => r.gameId)));
     if (!pendingIds.length) { setNhlGradeStatus('Nothing pending.'); return; }
     setNhlGradeStatus('Fetching official box scores…');
-    const boxes = await fetchNhlBoxes(pendingIds);
+    const boxes = await fetchNhlBoxes(pendingIds, true);
     if (!boxes) { setNhlGradeStatus('Box score feed unreachable — nothing graded, nothing simulated.'); return; }
     const out = gradeNhlLedger(nhlLedger, boxes);
     setNhlLedger(out.rows);
@@ -789,13 +800,13 @@ export default function App() {
     nhlCard.add(rows);
     setNhlAutoStatus(`Auto-logged ${rows.length} skater-market projection(s) for ${nhlDate} at ${stamp()} (pre-game only; nothing to click).`);
   }, [nhlProjections, nhlLiveGames, nhlDate]);
-  const nhlGo = useAutoGrade(async () => {
+  const nhlGo = useAutoGrade(async (manual = false) => {
     const today = getTodayIsoDate();
     const pendC = nhlCard.ref.current.filter(r => r.result === null && r.date <= today);
     const pendL = nhlLedgerRef.current.filter(r => r.result === null && !r.demo);
     if (!pendC.length && !pendL.length) return;
     const ids = Array.from(new Set([...pendC.map(r => Number(r.gameId)), ...pendL.map(r => r.gameId)])).filter(n => n > 0);
-    const boxes = await fetchNhlBoxes(ids);
+    const boxes = await fetchNhlBoxes(ids, manual);
     if (!boxes) { setNhlCardGrade('NHL box-score feed unreachable — nothing graded, nothing simulated.'); return; }
     const gc = gradeNhlCard(nhlCard.ref.current, boxes, today);
     const gl = gradeNhlLedger(nhlLedgerRef.current, boxes);
@@ -834,17 +845,20 @@ export default function App() {
     nflCard.add(rows);
     setNflAutoStatus(`Auto-logged ${rows.length} receiver reception projection(s) for week ${nflMeta.week} at ${stamp()} (games not yet kicked off; nflverse inputs only).`);
   }, [nflLiveGames, nflLiveRosters, nflInjuries, nflInjuriesAvailable, nflMeta]);
-  const nflGo = useAutoGrade(async () => {
+  const nflGo = useAutoGrade(async (manual = false) => {
     const today = getTodayIsoDate();
     const pricedWeeks = nflSnapsRef.current.filter(s => s.hasMarket !== false && !nflActualsRef.current[`${s.season}-${s.week}-${normalizePlayerName(s.player)}`]).map(s => `${s.season}-${s.week}`);
     const weeks = Array.from(new Set([...nflPendingWeeks(nflCard.ref.current), ...pricedWeeks]));
     if (!weeks.length) return;
     const payloads: Record<string, NflGradesPayload | null> = {};
-    for (const w of weeks) { const [se, wk] = w.split('-').map(Number); payloads[w] = await fetchNflGrades(se, wk); }
+    for (const w of weeks) { const [se, wk] = w.split('-').map(Number); payloads[w] = await fetchNflGrades(se, wk, manual); }
     if (Object.values(payloads).every(v => v === null)) { setNflCardGrade('nflverse results unreachable — nothing graded, nothing simulated.'); return; }
     const gc = gradeNflCard(nflCard.ref.current, payloads, today);
     if (gc.graded + gc.voided) nflCard.setRows(gc.rows);
     gradePickerWithCardRows('nfl', gc.rows);
+    for (const payload of Object.values(payloads)) {
+      if (payload) gradeNflPickerWithGradesPayload(payload);
+    }
     // priced lines: record the real final in the same actuals store the manual grader uses
     const updated = { ...nflActualsRef.current };
     let gl = 0;
@@ -1077,7 +1091,7 @@ export default function App() {
     try {
       const datesToGrade = targetDate ? [targetDate] : Array.from(new Set([...pendP, ...pendL].map(r => r.date).concat(pendPickerDates)));
       if (manual) setNbaGradeStatus(`Fetching real box scores for ${datesToGrade.join(', ')}…`);
-      const lines = await fetchNbaActuals(datesToGrade);
+      const lines = await fetchNbaActuals(datesToGrade, manual);
       if (!lines) {
         const msg = 'Box score feed unreachable — nothing graded, nothing simulated.';
         setNbaGradeStatus(msg);
@@ -1097,9 +1111,6 @@ export default function App() {
       const playerNameMap = nbaState?.players ? new Map(nbaState.players.map(p => [p.playerId, p.name])) : undefined;
       const gradedPickerPlays = gradeNbaPickerWithBoxLines(lines, playerNameMap);
       gradePickerWithCardRows('nba', gp.rows);
-      if (gradedPickerPlays > 0) {
-        window.dispatchEvent(new CustomEvent('gatekeep_picker_graded', { detail: { sport: 'nba', count: gradedPickerPlays } }));
-      }
 
       console.info(`[nba grade] dates requested: ${datesToGrade.join(', ')} | lines returned: ${lines.length} | daily card: ${gp.graded} graded, ${gp.voided} voided, ${gp.pending} pending | priced plays: ${gl.graded} graded, ${gl.voided} voided, ${gl.pending} pending | picker plays: ${gradedPickerPlays} graded`);
 
@@ -1121,7 +1132,7 @@ export default function App() {
     setNbaStatusLines(['Refreshing NBA slate…']);
     try {
       const [games, state, injuries] = await Promise.all([
-        fetchNbaSchedule(nbaDate),
+        fetchNbaSchedule(nbaDate, true),
         fetchNbaState(nbaDate),
         fetchNbaInjuries()
       ]);
@@ -1145,10 +1156,7 @@ export default function App() {
   useEffect(() => { if (activeSport === 'nba' && activeSubTab === 'scoreboard') void nbaAutoGrade(false); }, [activeSport, activeSubTab]);
   // Cross-sport overnight & morning-safe auto-grading sweep
   useEffect(() => {
-    // 1. Initial sweep on app mount (morning after 05:00 auto-forces last 7 days)
-    void sweepPendingPickerGrades();
-
-    // 2. Respond to sweep requests dispatched across components
+    // 1. Respond to sweep requests dispatched across components
     const handleSweepRequested = (e: Event) => {
       const detail = (e as CustomEvent).detail;
       const force = detail?.force ?? false;
@@ -1242,8 +1250,27 @@ export default function App() {
      ========================================================================= */
   const paper = useDailyCard<PaperTicket>('gatekeep_parlay_paper_v1', getTodayIsoDate);
   const [paperStatus, setPaperStatus] = useState('');
-  const pricedNbaLegs = React.useMemo(() => legsFromPricedLedger(nbaLedger, 'nba', getTodayIsoDate(), (id, m) => nbaPreds.find(r => r.playerId === id && r.market === m && r.date === getTodayIsoDate())?.pm ?? null), [nbaLedger, nbaPreds]);
-  const pricedNhlLegs = React.useMemo(() => legsFromPricedLedger(nhlLedger, 'nhl', getTodayIsoDate()), [nhlLedger]);
+  const formForNba = React.useCallback((id: number | string, m: string, line: number, side: 'OVER' | 'UNDER') => {
+    const p = nbaProjections.find(x => x.playerId === id);
+    if (!p?.recentLogs?.length) return null;
+    const logs = p.recentLogs.map(g => g.counts[m as NbaMarket]).filter(v => Number.isFinite(v)).reverse();
+    return computePlayerCardForm(logs, line, side);
+  }, [nbaProjections]);
+  const formForNhl = React.useCallback((id: number | string, m: string, line: number, side: 'OVER' | 'UNDER') => {
+    const p = nhlProjections.find(x => x.playerId === id);
+    if (!p) return null;
+    const logs = m === 'pts' ? p.recentPoints : p.recentShots;
+    return computePlayerCardForm(logs || [], line, side);
+  }, [nhlProjections]);
+
+  const pricedNbaLegs = React.useMemo(
+    () => legsFromPricedLedger(nbaLedger, 'nba', getTodayIsoDate(), (id, m) => nbaPreds.find(r => r.playerId === id && r.market === m && r.date === getTodayIsoDate())?.pm ?? null, formForNba),
+    [nbaLedger, nbaPreds, formForNba]
+  );
+  const pricedNhlLegs = React.useMemo(
+    () => legsFromPricedLedger(nhlLedger, 'nhl', getTodayIsoDate(), undefined, formForNhl),
+    [nhlLedger, formForNhl]
+  );
   const pricedNflLegs = React.useMemo(() => legsFromNflSnapshots(nflSnapshots, getTodayIsoDate()), [nflSnapshots]);
   const cardBySport: Record<PSport, CardRow[]> = { nba: nbaPreds, nhl: nhlCard.rows, nfl: nflCard.rows, mlb: mlbCard.rows };
   const allSlateCardRows = React.useMemo<CardRow[]>(() => {
@@ -1251,24 +1278,40 @@ export default function App() {
   }, [nbaPreds, nhlCard.rows, nflCard.rows, mlbCard.rows]);
   const poolFor = (sp: PSport, priced: ParlayLeg[]): ParlayLeg[] => {
     const today = getTodayIsoDate();
-    return buildPool(cardBySport[sp].filter(r => r.result === null && r.date === today).map(r => legFromCard(r, sp)), priced);
+    const cardLegs = cardBySport[sp]
+      .filter(r => r.result === null && r.date === today)
+      .map(r => {
+        const leg = legFromCard(r, sp);
+        if (leg.form) return leg;
+        if (sp === 'nba') {
+          const f = formForNba(leg.playerId, leg.market, leg.line, leg.side);
+          return f ? { ...leg, form: f } : leg;
+        }
+        if (sp === 'nhl') {
+          const f = formForNhl(leg.playerId, leg.market, leg.line, leg.side);
+          return f ? { ...leg, form: f } : leg;
+        }
+        return leg;
+      });
+    return buildPool(cardLegs, priced);
   };
   // build the day's fixed menu a few seconds after the board changes (so a half-loaded slate is not frozen into tickets)
   useEffect(() => {
     const t = setTimeout(() => {
       const today = getTodayIsoDate();
       const made: PaperTicket[] = [];
+      const paperRules = { ...DEFAULT_RULES, minP: 0.60, requireForm: true };
       (['nba', 'nhl', 'nfl', 'mlb'] as PSport[]).forEach(sp => {
         const pool = poolFor(sp, sp === 'nba' ? pricedNbaLegs : sp === 'nhl' ? pricedNhlLegs : sp === 'nfl' ? pricedNflLegs : []);
         if (pool.length < 2) return;
-        made.push(...paperTicketsFor(sp, pool, [...paper.ref.current, ...made], today));
+        made.push(...paperTicketsFor(sp, pool, [...paper.ref.current, ...made], today, paperRules));
       });
       if (!made.length) return;
       paper.add(made);
-      setPaperStatus(`Auto-built ${made.length} paper ticket(s) at ${stamp()} from pre-game probabilities (fixed menu, nothing hand-picked, nothing bet).`);
+      setPaperStatus(`Auto-built ${made.length} paper ticket(s) at ${stamp()} from pre-game probabilities (fixed menu, form+model gated).`);
     }, 4000);
     return () => clearTimeout(t);
-  }, [nbaPreds.length, nhlCard.rows.length, nflCard.rows.length, mlbCard.rows.length, pricedNbaLegs, pricedNhlLegs, pricedNflLegs]);
+  }, [nbaPreds.length, nhlCard.rows.length, nflCard.rows.length, mlbCard.rows.length, pricedNbaLegs, pricedNhlLegs, pricedNflLegs, formForNba, formForNhl]);
   // grade them from the already-graded daily-card / priced rows (no new feed)
   useEffect(() => {
     if (!paper.ref.current.some(t => t.result === null)) return;
@@ -1493,7 +1536,7 @@ export default function App() {
         activeSubTab={activeSubTab}
         setActiveSubTab={setActiveSubTab}
         onOpenScreenshotUpload={() => setShowScreenshotModal(true)}
-        onRefreshLiveSchedule={refreshAllSchedules}
+        onRefreshLiveSchedule={() => refreshAllSchedules(true)}
         isLoadingSchedule={isLoadingSchedule}
         myBetsCount={{
           total: personalBets.length,
@@ -1543,7 +1586,7 @@ export default function App() {
               </span>
             ))}
             <button
-              onClick={refreshAllSchedules}
+              onClick={() => refreshAllSchedules(true)}
               disabled={isLoadingSchedule}
               className="text-sky-400 hover:text-white flex items-center gap-1 text-[11px] underline ml-1 cursor-pointer"
             >
@@ -1584,6 +1627,7 @@ export default function App() {
                 onOpenScreenshotUpload={() => setShowScreenshotModal(true)}
                 onLogBet={handleDeskLogBet}
                 cardRows={nflCard.rows}
+                bet={bet}
                 onAddToTicket={() => setActiveSubTab('parlays')}
                 onTriggerGrade={() => void nflGo(true)}
               />
@@ -1687,6 +1731,7 @@ export default function App() {
                 onOpenScreenshotUpload={() => setShowScreenshotModal(true)}
                 onLogBet={handleDeskLogBet}
                 cardRows={mlbCard.rows}
+                bet={bet}
                 onAddToTicket={() => setActiveSubTab('parlays')}
                 onTriggerGrade={() => void mlbGo(true)}
               />

@@ -3,10 +3,10 @@ import { NhlSkaterProjection, NhlGameMatchup, NhlMarket, NhlOddsMap, NhlSettings
 import { NhlPlayerRow } from './NhlPlayerRow';
 import { Calendar, Zap, Search, X } from 'lucide-react';
 import { evalNhlRow, marketOf } from '../../lib/nhl_board';
-import { BettableConfig, bestLine } from '../../lib/bettable';
+import { BettableConfig, bestLine, getPotdGateConfig } from '../../lib/bettable';
 import { rankDeskRows, DeskSortOption, DESK_SORT_LABELS, formSampleFromLogs } from '../../lib/desk_rank';
 import { getNhlMarketVariance, MarketVarianceInfo } from '../../lib/market_variance';
-import { getNhlPickOfTheDay } from '../../lib/pick_of_the_day';
+import { getNhlPickOfTheDay, hasOddsImport } from '../../lib/pick_of_the_day';
 import { PickOfTheDayCard } from '../common/PickOfTheDayCard';
 import { TodaysPlaysSection, DeskPlayItem } from '../common/TodaysPlaysSection';
 import { CardRow } from '../../lib/card_core';
@@ -64,9 +64,33 @@ export const NhlDesk: React.FC<NhlDeskProps> = ({
 
   const entryFor = (m: NhlMarket, id: number, line: number) => oddsMap[nhlOddsKey(m, id, line)];
 
+  const oddsLinesByMarketPlayer = useMemo(() => {
+    const map = new Map<string, number[]>();
+    for (const [k, entry] of Object.entries(oddsMap)) {
+      if (!entry || (entry.over == null && entry.under == null)) continue;
+      const parts = k.split(':');
+      if (parts.length !== 3) continue;
+      const l = parseFloat(parts[2]);
+      if (!Number.isFinite(l)) continue;
+      const mk = `${parts[0]}:${parts[1]}`;
+      const arr = map.get(mk) || [];
+      if (!arr.includes(l)) arr.push(l);
+      map.set(mk, arr);
+    }
+    return map;
+  }, [oddsMap]);
+
+  const linesForPlayer = (m: NhlMarket, id: number, baseLines: number[]) => {
+    const extra = oddsLinesByMarketPlayer.get(`${m}:${id}`);
+    if (!extra || extra.length === 0) return baseLines;
+    return Array.from(new Set([...baseLines, ...extra])).sort((a, b) => a - b);
+  };
+
   const ranked = useMemo(() => rankDeskRows(onBoard, {
     sport: 'nhl', market, cfg: bet, sortBy, deprioritizeWeakForm,
-    linesOf: p => marketOf(p, market)!.lines, defaultLine: p => marketOf(p, market)!.defaultLine, picked: p => lines[`${market}:${p.playerId}`],
+    linesOf: p => linesForPlayer(market, p.playerId, marketOf(p, market)!.lines),
+    defaultLine: p => marketOf(p, market)!.defaultLine,
+    picked: p => lines[`${market}:${p.playerId}`],
     entryAt: (p, l) => entryFor(market, p.playerId, l),
     evalAt: (p, l) => {
       const r = evalNhlRow(p, market, l, entryFor(market, p.playerId, l), settings);
@@ -75,8 +99,12 @@ export const NhlDesk: React.FC<NhlDeskProps> = ({
       return { hasMarket: d.hasMarket, evOver: d.evOver, evUnder: d.evUnder, edgeOver: d.edgeOver, edgeUnder: d.edgeUnder, pOver: r.pOver, pUnder: r.pUnder };
     },
     mu: p => marketOf(p, market)!.mu, pm: () => null, inputs: p => p.inputsSource, availability: p => p.availability,
+    sideOf: (p, l) => {
+      const d = evalNhlRow(p, market, l, entryFor(market, p.playerId, l), settings)?.decision;
+      return d?.tag === 'FADE' ? 'under' : 'over';
+    },
     formOf: (p, l, side) => formSampleFromLogs(market === 'sog' ? p.recentShots : p.recentPoints, l, side)
-  }), [onBoard, projections, market, bet, lines, oddsMap, settings, sortBy, deprioritizeWeakForm]);
+  }), [onBoard, projections, market, bet, lines, oddsMap, oddsLinesByMarketPlayer, settings, sortBy, deprioritizeWeakForm]);
 
   const lineFor = (p: NhlSkaterProjection) => ranked.find(r => r.p === p)?.line ?? marketOf(p, market)!.defaultLine;
   const tagOf = (p: NhlSkaterProjection) => evalNhlRow(p, market, lineFor(p), entryFor(market, p.playerId, lineFor(p)), settings)?.decision.tag ?? 'PASS';
@@ -96,7 +124,8 @@ export const NhlDesk: React.FC<NhlDeskProps> = ({
     return Array.from(varianceMap.values()).filter(v => v.isHighVariance).length;
   }, [varianceMap]);
 
-  // Pick of the Day: Highest EV bettable play across NHL markets ('sog', 'pts') (stable per date)
+  // Pick of the Day (Rule B): EV-ranked among Form >=70%, Model >=60% gated plays across NHL markets ('sog', 'pts')
+  const potdCfg = getPotdGateConfig(bet);
   const pickOfTheDay = useMemo(() => {
     return getNhlPickOfTheDay(projections, oddsMap, settings, bet, date);
   }, [projections, oddsMap, settings, bet, date]);
@@ -112,7 +141,8 @@ export const NhlDesk: React.FC<NhlDeskProps> = ({
         const mp = marketOf(p, m);
         if (!mp) continue;
 
-        const pricedLines = mp.lines.filter(l => {
+        const candidateLines = linesForPlayer(m, p.playerId, mp.lines);
+        const pricedLines = candidateLines.filter(l => {
           const e = entryFor(m, p.playerId, l);
           return !!e && (e.over != null || e.under != null);
         });
@@ -281,7 +311,15 @@ export const NhlDesk: React.FC<NhlDeskProps> = ({
       </div>
 
       {/* Pick of the Day (NHL Shots + Points) */}
-      <PickOfTheDayCard pick={pickOfTheDay} sportLabel="NHL Shots + Points" />
+      <PickOfTheDayCard
+        pick={pickOfTheDay}
+        sportLabel="NHL Shots + Points"
+        hasImportedOdds={hasOddsImport('nhl', date) || todaysPlays.some(p => p.hasMarket !== false && p.odds != null)}
+        formFloor={potdCfg.formFloor}
+        modelFloorPct={potdCfg.modelFloorPct}
+        requireForm={potdCfg.requireForm}
+        requireModelFloor={potdCfg.requireModelFloor}
+      />
 
       {/* Today's Plays (Multi-Market: Shots + Points) */}
       <TodaysPlaysSection
@@ -346,6 +384,11 @@ export const NhlDesk: React.FC<NhlDeskProps> = ({
             <span className="text-[10px] font-mono text-cyan-300 px-1.5" title="Active desk sort mode">
               Active: <strong>{DESK_SORT_LABELS[sortBy]}</strong>
             </span>
+            {sortBy === 'process' && (
+              <span className="text-[10px] font-mono text-emerald-300/90 px-1.5">
+                Form &ge;70% first, then by Process score
+              </span>
+            )}
           </div>
         </div>
 

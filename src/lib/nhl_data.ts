@@ -242,10 +242,38 @@ export interface NhlBoxResult {
   players: Record<string, { sog: number; points: number; toiSec: number }>;
 }
 
+const NHL_VOID_SCHEDULE_STATES = new Set(['PPD', 'CNCL', 'SUSP']);
+const NHL_FINAL_GAME_STATES = new Set([
+  'OFF',
+  'FINAL',
+  'OFFICIAL',
+  '7',
+  'OVER',
+  'FINAL_OT',
+  'FINAL_SO',
+  'FINAL/OT',
+  'FINAL/SO',
+  'FINAL OT',
+  'FINAL SO',
+]);
+
+export function isNhlGameVoidedState(boxOrGame: any): boolean {
+  const sched = String(boxOrGame?.gameScheduleState || '').toUpperCase().trim();
+  const state = String(boxOrGame?.gameState || '').toUpperCase().trim();
+  return NHL_VOID_SCHEDULE_STATES.has(sched) || NHL_VOID_SCHEDULE_STATES.has(state);
+}
+
+export function isNhlGameFinalState(boxOrGame: any): boolean {
+  if (isNhlGameVoidedState(boxOrGame)) return false;
+  const state = String(boxOrGame?.gameState || '').toUpperCase().trim();
+  if (!state) return false;
+  if (NHL_FINAL_GAME_STATES.has(state)) return true;
+  if (state.startsWith('FINAL') || state.startsWith('OFFICIAL')) return true;
+  return false;
+}
+
 export function parseNhlBoxscore(box: any): NhlBoxResult {
-  const state = String(box?.gameState || '').toUpperCase();
-  const sched = String(box?.gameScheduleState || '').toUpperCase();
-  const voided = ['PPD', 'CNCL', 'SUSP'].includes(sched);
+  const voided = isNhlGameVoidedState(box);
   const players: NhlBoxResult['players'] = {};
   for (const side of ['awayTeam', 'homeTeam'] as const) {
     const grp = box?.playerByGameStats?.[side] || {};
@@ -258,7 +286,7 @@ export function parseNhlBoxscore(box: any): NhlBoxResult {
       };
     }
   }
-  return { final: (state === 'OFF' || state === 'FINAL') && !voided, voided, players };
+  return { final: isNhlGameFinalState(box), voided, players };
 }
 
 export function gradeNhlLedger(
@@ -339,9 +367,9 @@ export function gradeNhlLedger(
 /* Client fetchers                                                     */
 /* ------------------------------------------------------------------ */
 
-export async function fetchNhlSchedule(dateStr: string): Promise<NhlGameMatchup[]> {
+export async function fetchNhlSchedule(dateStr: string, refresh = false): Promise<NhlGameMatchup[]> {
   try {
-    const res = await fetch(`/api/nhl/schedule?date=${dateStr}`);
+    const res = await fetch(`/api/nhl/schedule?date=${dateStr}${refresh ? '&refresh=1' : ''}`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     return (data.games || []).map((g: any) => ({
@@ -393,14 +421,18 @@ export async function fetchNhlInjuries(): Promise<NhlInjury[] | null> {
   }
 }
 
-export async function fetchNhlBoxes(gameIds: number[]): Promise<Record<string, NhlBoxResult> | null> {
+export async function fetchNhlBoxes(gameIds: number[], refresh = false): Promise<Record<string, NhlBoxResult> | null> {
   if (!gameIds.length) return {};
   try {
-    const res = await fetch(`/api/nhl/boxscores?gameIds=${gameIds.join(',')}`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
+    const uniq = Array.from(new Set(gameIds.filter(id => Number.isFinite(id) && id > 0)));
     const out: Record<string, NhlBoxResult> = {};
-    for (const [id, v] of Object.entries<any>(data.games || {})) if (v) out[id] = parseNhlBoxscore(v);
+    for (let i = 0; i < uniq.length; i += 35) {
+      const chunk = uniq.slice(i, i + 35);
+      const res = await fetch(`/api/nhl/boxscores?gameIds=${chunk.join(',')}${refresh ? '&refresh=1' : ''}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      for (const [id, v] of Object.entries<any>(data.games || {})) if (v) out[id] = parseNhlBoxscore(v);
+    }
     return out;
   } catch (e) {
     console.warn('NHL box fetch failed', e);

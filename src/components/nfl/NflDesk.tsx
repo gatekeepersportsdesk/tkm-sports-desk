@@ -1,18 +1,28 @@
 import React, { useState } from 'react';
 import { NflPropSnapshot, NflGameContext } from '../../types/nfl';
 import { NflPropRow } from './NflPropRow';
-import { NFL_GAMES, getPlayersForTeam } from '../../data/nfl_seed';
+import { getPlayersForTeam } from '../../data/nfl_seed';
+import { resolveNflSnapshotOpp } from '../../lib/nflverse';
 import { baselineSnapshot, snapshotFor, resolveReceiver, NflImportContext } from '../../lib/nfl_import';
-import { getTodayDayOfWeek } from '../../lib/dates';
+import { getTodayDayOfWeek, getTodayIsoDate } from '../../lib/dates';
 import { ArrowDown, ArrowUp, Zap, Search, X } from 'lucide-react';
 import { getNflMarketVariance } from '../../lib/market_variance';
-import { getNflPickOfTheDay } from '../../lib/pick_of_the_day';
+import { getNflPickOfTheDay, hasOddsImport } from '../../lib/pick_of_the_day';
+import { BettableConfig, getPotdGateConfig } from '../../lib/bettable';
 import { PickOfTheDayCard } from '../common/PickOfTheDayCard';
 import { TodaysPlaysSection, DeskPlayItem } from '../common/TodaysPlaysSection';
 import { CardRow } from '../../lib/card_core';
 import { parseOdds, calculateEdgePp, calculateEv } from '../../lib/odds';
 import { computePlayerCardForm, isFormFightingLean } from '../../lib/player_card_form';
-import { computeProcessScore, formSampleFromLogs, isWeakL10Form, DESK_SORT_LABELS, DeskSortOption } from '../../lib/desk_rank';
+import {
+  computeProcessScore,
+  formSampleFromLogs,
+  isWeakL10Form,
+  isProcessFormQualifying,
+  compareProcessDeskItems,
+  DESK_SORT_LABELS,
+  DeskSortOption
+} from '../../lib/desk_rank';
 import { isMatchingPotd } from '../../lib/picker_grading';
 
 interface NflDeskProps {
@@ -31,6 +41,7 @@ interface NflDeskProps {
   onOpenScreenshotUpload?: () => void;
   onLogBet?: (draft: { sport: 'nfl'; player: string; team?: string; opp?: string; market: string; side: 'OVER' | 'UNDER'; line: number; odds: number }) => void;
   cardRows?: CardRow[];
+  bet?: BettableConfig;
   onAddToTicket?: (play: DeskPlayItem) => void;
   onTriggerGrade?: () => Promise<void> | void;
 }
@@ -38,7 +49,7 @@ interface NflDeskProps {
 export const NflDesk: React.FC<NflDeskProps> = ({
   snapshots: externalSnapshots,
   bets,
-  games = NFL_GAMES,
+  games = {},
   liveRosters = {},
   rosterStatus,
   injuries = {},
@@ -49,10 +60,11 @@ export const NflDesk: React.FC<NflDeskProps> = ({
   onOpenScreenshotUpload,
   onLogBet,
   cardRows,
+  bet,
   onAddToTicket,
   onTriggerGrade
 }) => {
-  const allGames = Object.values(games && Object.keys(games).length > 0 ? games : NFL_GAMES);
+  const allGames = Object.values(games || {});
   
   // Available days
   const availableDays: string[] = Array.from(new Set(allGames.map(g => g.day as string)));
@@ -76,10 +88,12 @@ export const NflDesk: React.FC<NflDeskProps> = ({
   const currentSnapshots = externalSnapshots;
   const gateCtx = { injuries, injuriesAvailable };
 
-  // Pick of the Day: Highest EV bettable play across NFL prop snapshots (stable per date)
+  // Pick of the Day (Rule B): EV-ranked among Form >=70%, Model >=60% gated plays across NFL snapshots
+  const todayIso = getTodayIsoDate();
+  const potdCfg = getPotdGateConfig(bet);
   const pickOfTheDay = React.useMemo(() => {
-    return getNflPickOfTheDay(currentSnapshots, undefined, new Date().toISOString().split('T')[0]);
-  }, [currentSnapshots]);
+    return getNflPickOfTheDay(currentSnapshots, bet, todayIso, games);
+  }, [currentSnapshots, bet, todayIso, games]);
 
   // Today's Plays for the desk and parlay groups
   const todaysPlays: DeskPlayItem[] = React.useMemo(() => {
@@ -113,7 +127,7 @@ export const NflDesk: React.FC<NflDeskProps> = ({
         id: s.id || `${s.player}:receptions:${s.line}`,
         player: s.player,
         team: s.team,
-        opp: s.gameKey || '',
+        opp: resolveNflSnapshotOpp(s, games),
         market: 'receptions',
         marketLabel: 'Receptions',
         side,
@@ -131,7 +145,7 @@ export const NflDesk: React.FC<NflDeskProps> = ({
       });
     }
     return list;
-  }, [currentSnapshots, pickOfTheDay]);
+  }, [currentSnapshots, pickOfTheDay, games]);
 
   const handleUpdateLine = (game: NflGameContext, playerName: string, line: number, overOdds: string, underOdds: string) => {
     // Resolve the receiver from the roster the row came from (never guess a team).
@@ -158,7 +172,12 @@ export const NflDesk: React.FC<NflDeskProps> = ({
     // For each player on this team, find or create their snapshot for this game
     return teamPlayers.map(p => {
       const existing = currentSnapshots.find(s => s.player === p.name && s.gameKey === game.id);
-      if (existing) return existing;
+      if (existing) {
+        if ((!existing.recentReceptions || existing.recentReceptions.length === 0) && p.recentReceptions?.length) {
+          return { ...existing, recentReceptions: p.recentReceptions };
+        }
+        return existing;
+      }
 
       // Model-only baseline: no odds are invented, so it can never be a BET.
       return baselineSnapshot(p, game, gateCtx);
@@ -350,6 +369,11 @@ export const NflDesk: React.FC<NflDeskProps> = ({
                   : DESK_SORT_LABELS[sortOrder as DeskSortOption]
               }</strong>
             </span>
+            {sortOrder === 'process' && (
+              <span className="text-[10px] font-mono text-emerald-300/90 px-1.5">
+                Form &ge;70% first, then by Process score
+              </span>
+            )}
           </div>
 
           <button
@@ -368,7 +392,15 @@ export const NflDesk: React.FC<NflDeskProps> = ({
       </div>
 
       {/* Pick of the Day (NFL Receptions) */}
-      <PickOfTheDayCard pick={pickOfTheDay} sportLabel="NFL Receptions" />
+      <PickOfTheDayCard
+        pick={pickOfTheDay}
+        sportLabel="NFL Receptions"
+        hasImportedOdds={hasOddsImport('nfl', todayIso) || todaysPlays.some(p => p.hasMarket !== false && p.odds != null)}
+        formFloor={potdCfg.formFloor}
+        modelFloorPct={potdCfg.modelFloorPct}
+        requireForm={potdCfg.requireForm}
+        requireModelFloor={potdCfg.requireModelFloor}
+      />
 
       {/* Today's Plays */}
       <TodaysPlaysSection
@@ -376,7 +408,7 @@ export const NflDesk: React.FC<NflDeskProps> = ({
         sportKey="nfl"
         plays={todaysPlays}
         pickOfTheDay={pickOfTheDay}
-        date={new Date().toISOString().slice(0, 10)}
+        date={getTodayIsoDate()}
         cardRows={cardRows}
         onAddToTicket={onAddToTicket}
         onTriggerGrade={onTriggerGrade}
@@ -437,6 +469,37 @@ export const NflDesk: React.FC<NflDeskProps> = ({
               const logs: number[] = Array.isArray((s as any).recentReceptions) ? (s as any).recentReceptions : [];
               return formSampleFromLogs(logs, s.line, s.lean);
             };
+            if (sortOrder === 'process') {
+              return [...list].sort((a, b) => {
+                const formA = formFor(a);
+                const formB = formFor(b);
+                const pricedA = a.hasMarket !== false;
+                const pricedB = b.hasMarket !== false;
+                const edgeA = pricedA ? a.edge * 100 : 0;
+                const edgeB = pricedB ? b.edge * 100 : 0;
+                const probA = winPctOf(a);
+                const probB = winPctOf(b);
+                return compareProcessDeskItems(
+                  {
+                    formQualifying: isProcessFormQualifying(formA),
+                    processScore: computeProcessScore(probA, edgeA, pricedA, formA),
+                    modelWinProb: probA,
+                    edge: edgeA,
+                    weakForm: isWeakL10Form(formA),
+                    tieMu: a.mu
+                  },
+                  {
+                    formQualifying: isProcessFormQualifying(formB),
+                    processScore: computeProcessScore(probB, edgeB, pricedB, formB),
+                    modelWinProb: probB,
+                    edge: edgeB,
+                    weakForm: isWeakL10Form(formB),
+                    tieMu: b.mu
+                  },
+                  deprioritizeWeakForm
+                );
+              });
+            }
             const sortKeyFor = (s: NflPropSnapshot) => {
               const form = formFor(s);
               const priced = s.hasMarket !== false;
@@ -451,8 +514,6 @@ export const NflDesk: React.FC<NflDeskProps> = ({
                 const l10 = form?.l10HitRate ?? null;
                 const l5 = form?.l5HitRate ?? null;
                 key = l10 === null && l5 === null ? -1 : (l10 ?? l5 ?? 0) * 1000 + (l5 ?? 0) * 10 + (priced ? 1 : 0);
-              } else if (sortOrder === 'process') {
-                key = computeProcessScore(prob, edgePp, priced, form);
               }
               if (deprioritizeWeakForm && isWeakL10Form(form)) key -= 10000;
               return key;
@@ -539,6 +600,7 @@ export const NflDesk: React.FC<NflDeskProps> = ({
                         <NflPropRow
                           key={snap.id}
                           snapshot={snap}
+                          opp={resolveNflSnapshotOpp(snap, games)}
                           isBetPlaced={Boolean(bets[snap.id])}
                           isPotd={pickOfTheDay != null && pickOfTheDay.player === snap.player && Math.abs(pickOfTheDay.line - snap.line) < 1e-6}
                           onRecordBet={onRecordBet}
@@ -565,6 +627,7 @@ export const NflDesk: React.FC<NflDeskProps> = ({
                         <NflPropRow
                           key={snap.id}
                           snapshot={snap}
+                          opp={resolveNflSnapshotOpp(snap, games)}
                           isBetPlaced={Boolean(bets[snap.id])}
                           isPotd={pickOfTheDay != null && pickOfTheDay.player === snap.player && Math.abs(pickOfTheDay.line - snap.line) < 1e-6}
                           onRecordBet={onRecordBet}

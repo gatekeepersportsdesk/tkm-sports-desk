@@ -155,6 +155,70 @@ export const BettableSettings: React.FC<Props> = ({ cfg, onChange }) => {
         ))}
       </div>
 
+      {/* 2b. Pick of the Day Gates */}
+      <div className="border-t border-[#222d3e] pt-4 space-y-3">
+        <div>
+          <h3 className="text-sm font-bold uppercase tracking-wide text-white">Pick of the Day Gates (all sports)</h3>
+          <p className="text-xs text-[#8b97ac]">
+            Candidates must clear BOTH L5 and L10 form hit rate, clear μ vs line, and minimum model probability, have a bettable posted price with EV &gt; 0 and |edge| ≤ 50pp, and rank by EV descending. If none clear, no POTD is crowned.
+          </p>
+        </div>
+        <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs font-mono">
+          <label className="p-3 bg-[#0f1520] rounded-xl border border-[#222d3e] flex items-center gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={cfg.potdRequireForm !== false}
+              onChange={e => onChange({ ...cfg, potdRequireForm: e.target.checked })}
+              className="accent-amber-400"
+            />
+            <span className="text-[#8b97ac] uppercase text-[11px]">Require form gate (L5 &amp; L10)</span>
+          </label>
+          <label className="p-3 bg-[#0f1520] rounded-xl border border-[#222d3e] block">
+            <span className="block text-[#8b97ac] uppercase text-[11px] mb-1">POTD min form hit%</span>
+            <input
+              type="number"
+              min="0"
+              max="100"
+              step="5"
+              disabled={cfg.potdRequireForm === false}
+              value={cfg.potdFormFloor ?? 70}
+              onChange={e => {
+                const v = parseFloat(e.target.value);
+                onChange({ ...cfg, potdFormFloor: Number.isFinite(v) ? Math.max(0, Math.min(100, v)) : 70 });
+              }}
+              className={`${field} ${cfg.potdRequireForm === false ? 'opacity-50 cursor-not-allowed' : ''}`}
+            />
+            <span className="text-[10px] text-[#556277] mt-1 block">Default 70% on BOTH L5 and L10 vs line/side.</span>
+          </label>
+          <label className="p-3 bg-[#0f1520] rounded-xl border border-[#222d3e] flex items-center gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={cfg.potdRequireModelFloor !== false}
+              onChange={e => onChange({ ...cfg, potdRequireModelFloor: e.target.checked })}
+              className="accent-amber-400"
+            />
+            <span className="text-[#8b97ac] uppercase text-[11px]">Require model win% floor</span>
+          </label>
+          <label className="p-3 bg-[#0f1520] rounded-xl border border-[#222d3e] block">
+            <span className="block text-[#8b97ac] uppercase text-[11px] mb-1">POTD min model win%</span>
+            <input
+              type="number"
+              min="0"
+              max="100"
+              step="1"
+              disabled={cfg.potdRequireModelFloor === false}
+              value={cfg.potdModelFloor ?? 60}
+              onChange={e => {
+                const v = parseFloat(e.target.value);
+                onChange({ ...cfg, potdModelFloor: Number.isFinite(v) ? Math.max(0, Math.min(100, v)) : 60 });
+              }}
+              className={`${field} ${cfg.potdRequireModelFloor === false ? 'opacity-50 cursor-not-allowed' : ''}`}
+            />
+            <span className="text-[10px] text-[#556277] mt-1 block">Default 60% model win probability.</span>
+          </label>
+        </div>
+      </div>
+
       {/* 3. Storage & Auto-Archive Settings */}
       <div className="border-t border-[#222d3e] pt-4 space-y-3">
         <div className="flex items-center gap-2">

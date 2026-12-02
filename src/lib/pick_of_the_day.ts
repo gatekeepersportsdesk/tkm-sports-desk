@@ -1,33 +1,46 @@
 /**
- * Pick of the Day Engine (All 4 Sports: NBA, NHL, NFL, MLB)
+ * Pick of the Day Engine — Rule B (All 4 Sports: NBA, NHL, NFL, MLB)
  *
- * Rules:
- * - POTD may ONLY be computed from rows that have BOTH:
- *     * A posted book line, AND
- *     * A posted American (or decimal) price on the chosen side
- *     from the CURRENT odds import for that sport/slate.
- * - If there is no successful odds import for the current slate date, OR no priced bettable rows:
- *     * Return null (shows empty state: "Import odds to unlock Pick of the Day.")
- *     * Never show a player, side, price, EV, or edge.
- *     * Never reuse yesterday's / stale / cached POTD.
- * - On successful odds import:
- *     * Recompute POTD immediately from the fresh priced set.
- *     * Set Calculated timestamp to post-import compute time (>= import time).
- * - Rank strictly by EV at the actual posted price among bettable rows only (highest EV first).
- * - Single correct edge_pp formula everywhere:
- *     implied_prob = american_to_implied(posted_price_on_chosen_side)
- *     edge_pp = (model_win_prob - implied_prob) * 100
- * - Hard sanity check: |edge_pp| <= 50 on standard player props. Rows with impossible edge are disqualified.
+ * Eligibility (all required):
+ *   1. Posted book line + price on the chosen side (odds imported for this slate)
+ *   2. EV > 0 at that posted price
+ *   3. |edge_pp| <= 50
+ *   4. Form gate (default on, floor 70%): L5 hit% >= 70 AND L10 hit% >= 70 vs that exact line & side.
+ *      Missing L5/L10 form logs ALWAYS DISQUALIFY (empty POTD > 60% L10 anchor).
+ *   5. Model gate (default on, floor 60%): modelProb >= 0.60, plus strict μ clearance.
+ *
+ * Ranking (among survivors only):
+ *   1. EV descending (primary)
+ *   2. Tie-break: higher modelProb, then higher edge_pp
+ *   (Do NOT rank by Process for POTD — Process stays on the desk sort only.)
+ *
+ * Zero survivors:
+ *   - Returns null ("No Pick of the Day — no priced play clears form ≥70% and model ≥60%.").
+ *   - NEVER falls back to pure max-EV or stale/cached POTD.
+ *
+ * NHL:
+ *   - Prefers market `sog` when BOTH `sog` and `pts` qualify for the same player;
+ *     does not block `pts` if `pts` is the only qualifying survivor for that player.
  */
 
-import { BettableConfig, usageIssue, juiceIssue, availabilityOk } from './bettable';
+import {
+  BettableConfig,
+  PotdGateConfig,
+  getPotdGateConfig,
+  usageIssue,
+  juiceIssue,
+  availabilityOk
+} from './bettable';
 import { NbaPlayerProjection, NbaSettings, NbaMarket, NBA_MARKETS, NBA_MARKET_LABEL, nbaOddsKey } from '../types/nba';
 import { evalNbaRow, NbaOddsMap } from './nba_board';
 import { NhlSkaterProjection, NhlOddsMap, NhlSettings, NhlMarket, nhlOddsKey } from '../types/nhl';
 import { evalNhlRow, marketOf } from './nhl_board';
-import { NflPropSnapshot } from '../types/nfl';
+import { NflPropSnapshot, NflGameContext } from '../types/nfl';
+import { resolveNflSnapshotOpp } from './nflverse';
 import { parseOdds, calculateEdgePp, calculateEv } from './odds';
 import { MlbGameMatchup, MlbBatterInput, MlbHitProjection, MlbGateResult } from '../types/mlb';
+import { computePlayerCardForm } from './player_card_form';
+import { evaluateMuClearance, evaluatePlayFormGate } from './form_gates';
 
 export interface PickOfTheDay {
   sport: 'nfl' | 'nhl' | 'nba' | 'mlb';
@@ -41,10 +54,19 @@ export interface PickOfTheDay {
   line: number;
   odds: number; // American odds, e.g. -115 or +125
   modelProb: number; // 0..1 (e.g. 0.582 for 58.2%)
+  modelMu?: number | null;
   edge: number; // percentage points (e.g. 9.4 for +9.4pp)
   ev: number; // decimal EV (e.g. 0.082 for +8.2% EV)
   capturedAt?: number; // epoch ms when captured (must be >= odds import time)
   details?: string;
+  processScore?: number;
+  formL5Pct?: number | null;
+  formL10Pct?: number | null;
+  formL5Games?: number;
+  formL10Games?: number;
+  formL5Avg?: number | null;
+  formL10Avg?: number | null;
+  winReason?: string;
 }
 
 export interface OddsImportMeta {
@@ -78,6 +100,140 @@ function removeItem(key: string): void {
     try { localStorage.removeItem(key); } catch { /* ignore */ }
   }
   memoryStore.delete(key);
+}
+
+function potdGateSignature(g: PotdGateConfig): string {
+  return `rule_b_v3_both70:${g.formFloor}:${g.modelFloorPct}:${g.requireForm ? 1 : 0}:${g.requireModelFloor ? 1 : 0}`;
+}
+
+function formatPctCompact(pct: number): string {
+  const rounded = Math.round(pct * 10) / 10;
+  return Number.isInteger(rounded) ? `${rounded}%` : `${rounded.toFixed(1)}%`;
+}
+
+export function formatPotdWinReason(params: {
+  formL5Pct?: number | null;
+  formL10Pct?: number | null;
+  formFloor?: number;
+  modelProb: number;
+  ev: number;
+}): string {
+  const floor = params.formFloor ?? 70;
+  const l10 = params.formL10Pct ?? null;
+  const l5 = params.formL5Pct ?? null;
+
+  let formPart = '';
+  if (l5 !== null && l5 >= floor && l10 !== null && l10 >= floor) {
+    formPart = `Form L5 ${l5}% · Form L10 ${l10}%`;
+  } else if (l10 !== null && l10 >= floor) {
+    formPart = l5 !== null ? `Form L5 ${l5}% · Form L10 ${l10}%` : `Form L10 ${l10}%`;
+  } else if (l5 !== null && l5 >= floor) {
+    formPart = l10 !== null ? `Form L5 ${l5}% (L10 ${l10}%)` : `Form L5 ${l5}%`;
+  } else if (l10 !== null) {
+    formPart = `Form L10 ${l10}%`;
+  } else if (l5 !== null) {
+    formPart = `Form L5 ${l5}%`;
+  }
+
+  const modelPart = `Model ${Math.round(params.modelProb * 100)}%`;
+  const evPart = `EV +${formatPctCompact(params.ev * 100)}`;
+
+  return [formPart, modelPart, evPart].filter(Boolean).join(' · ');
+}
+
+export function passesPotdPickGates(pick: PickOfTheDay, gateCfg: PotdGateConfig): boolean {
+  if (!pick || !(pick.ev > 0) || !Number.isFinite(pick.edge) || Math.abs(pick.edge) > 50) {
+    return false;
+  }
+  if (gateCfg.requireModelFloor && !(pick.modelProb >= gateCfg.modelFloor - 1e-9)) {
+    return false;
+  }
+  if (gateCfg.requireForm) {
+    const hasL5 = typeof pick.formL5Pct === 'number' && Number.isFinite(pick.formL5Pct);
+    const hasL10 = typeof pick.formL10Pct === 'number' && Number.isFinite(pick.formL10Pct);
+    if (!hasL5 || !hasL10) return false;
+    if ((pick.formL5Pct as number) < gateCfg.formFloor) return false;
+    if ((pick.formL10Pct as number) < gateCfg.formFloor) return false;
+  }
+  if (pick.modelMu != null && Number.isFinite(pick.modelMu)) {
+    const muCheck = evaluateMuClearance(pick.modelMu, pick.line, pick.side);
+    if (muCheck.hasMu && muCheck.isThin) return false;
+  }
+  return true;
+}
+
+/**
+ * Evaluates form + model + EV + strict μ clearance gates on a candidate and enriches it with
+ * `formL5Pct`, `formL10Pct`, `formL5Avg`, `formL10Avg`, and `winReason`.
+ * Returns `null` if any active gate fails.
+ */
+function buildQualifiedCandidate(
+  base: PickOfTheDay,
+  logsNewestFirst: number[] | null | undefined,
+  gateCfg: PotdGateConfig
+): PickOfTheDay | null {
+  if (!(base.ev > 0) || !Number.isFinite(base.edge) || Math.abs(base.edge) > 50) {
+    return null;
+  }
+  if (gateCfg.requireModelFloor && !(base.modelProb >= gateCfg.modelFloor - 1e-9)) {
+    return null;
+  }
+
+  const sideUpper = base.side.toUpperCase() as 'OVER' | 'UNDER';
+  const cardForm = computePlayerCardForm(logsNewestFirst, base.line, sideUpper);
+  const gate = evaluatePlayFormGate({
+    form: cardForm,
+    mu: base.modelMu,
+    line: base.line,
+    side: sideUpper,
+    formFloor: gateCfg.formFloor,
+    minL5Floor: 60,
+    requireBothWindows: true,
+    enforceForm: gateCfg.requireForm,
+    strictMu: true
+  });
+  if (!gate.passed) return null;
+
+  const l5Pct = gate.l5Pct;
+  const l10Pct = gate.l10Pct;
+
+  const winReason = formatPotdWinReason({
+    formL5Pct: l5Pct,
+    formL10Pct: l10Pct,
+    formFloor: gateCfg.formFloor,
+    modelProb: base.modelProb,
+    ev: base.ev
+  });
+
+  return {
+    ...base,
+    formL5Pct: l5Pct,
+    formL10Pct: l10Pct,
+    formL5Games: cardForm.l5.games,
+    formL10Games: cardForm.l10.games,
+    formL5Avg: cardForm.l5.avgStat,
+    formL10Avg: cardForm.l10.avgStat,
+    winReason
+  };
+}
+
+/**
+ * Rule B comparator among qualified POTD survivors:
+ *  1. EV descending (primary)
+ *  2. Tie-break: higher modelProb
+ *  3. Tie-break: higher edge_pp
+ */
+export function comparePotdCandidates(a: PickOfTheDay, b: PickOfTheDay): number {
+  if (Math.abs(b.ev - a.ev) > 1e-12) {
+    return b.ev - a.ev;
+  }
+  if (Math.abs(b.modelProb - a.modelProb) > 1e-12) {
+    return b.modelProb - a.modelProb;
+  }
+  if (Math.abs(b.edge - a.edge) > 1e-12) {
+    return b.edge - a.edge;
+  }
+  return 0;
 }
 
 /**
@@ -136,12 +292,12 @@ export function clearCachedPickOfTheDay(sport: string, date: string): void {
 }
 
 /**
- * Gets cached Pick of the Day with strict odds gating:
+ * Gets cached Pick of the Day with strict odds + form + model gating:
  * - If no odds import exists for this date, returns null (not undefined) and purges cache.
- * - If cached pick was captured BEFORE the import time, purges cache and returns undefined so it recomputes.
- * - If cached pick has impossible edge (|edge| > 50) or invalid EV, purges cache and returns undefined.
+ * - If cached pick was captured BEFORE the import time, violates active gate signature/floors,
+ *   or has impossible edge (|edge| > 50) / invalid EV, purges cache and returns undefined so it recomputes.
  */
-export function getCachedPickOfTheDay(sport: string, date: string): PickOfTheDay | null | undefined {
+export function getCachedPickOfTheDay(sport: string, date: string, bet?: BettableConfig): PickOfTheDay | null | undefined {
   if (!date) return undefined;
 
   // Strict odds gate: Must have an import record for this date
@@ -151,18 +307,21 @@ export function getCachedPickOfTheDay(sport: string, date: string): PickOfTheDay
     return null;
   }
 
+  const gateCfg = getPotdGateConfig(bet);
+  const expectedSig = potdGateSignature(gateCfg);
+
   try {
     const raw = getItem(`${POTD_KEY_PREFIX}${sport}_${date}`);
     if (raw) {
       const parsed = JSON.parse(raw);
       if (parsed && !parsed.none && parsed.player && parsed.odds != null && parsed.ev > 0) {
-        // Ensure cached pick was captured AFTER or at the import time and has valid edge
         const validEdge = parsed.edge != null && Math.abs(parsed.edge) <= 50;
         const validTime = parsed.capturedAt && parsed.capturedAt >= importMeta.at;
-        if (validEdge && validTime) {
+        const validSig = parsed.gateSig === expectedSig;
+        const validGates = passesPotdPickGates(parsed as PickOfTheDay, gateCfg);
+        if (validEdge && validTime && validSig && validGates) {
           return parsed as PickOfTheDay;
         } else {
-          // Stale pre-import pick or corrupted edge: purge and recompute
           clearCachedPickOfTheDay(sport, date);
           return undefined;
         }
@@ -173,17 +332,26 @@ export function getCachedPickOfTheDay(sport: string, date: string): PickOfTheDay
 }
 
 /**
- * Saves cached Pick of the Day ensuring post-import timestamp.
+ * Saves cached Pick of the Day ensuring post-import timestamp and active gate signature.
+ * Clears stale cache if `pick` is null.
  */
-export function saveCachedPickOfTheDay(sport: string, date: string, pick: PickOfTheDay | null): void {
+export function saveCachedPickOfTheDay(sport: string, date: string, pick: PickOfTheDay | null, bet?: BettableConfig): void {
   try {
-    if (pick && pick.odds != null && pick.ev > 0 && Math.abs(pick.edge) <= 50) {
+    if (!pick) {
+      clearCachedPickOfTheDay(sport, date);
+      return;
+    }
+    const gateCfg = getPotdGateConfig(bet);
+    if (passesPotdPickGates(pick, gateCfg) && pick.odds != null) {
       const importMeta = getOddsImportMeta(sport, date);
       const postImportTime = importMeta ? Math.max(importMeta.at, Date.now()) : Date.now();
       setItem(`${POTD_KEY_PREFIX}${sport}_${date}`, JSON.stringify({
         ...pick,
+        gateSig: potdGateSignature(gateCfg),
         capturedAt: pick.capturedAt && pick.capturedAt >= (importMeta?.at || 0) ? pick.capturedAt : postImportTime
       }));
+    } else {
+      clearCachedPickOfTheDay(sport, date);
     }
   } catch { /* ignore */ }
 }
@@ -191,10 +359,10 @@ export function saveCachedPickOfTheDay(sport: string, date: string, pick: PickOf
 /**
  * NBA Pick of the Day:
  * Scans all players and all 7 markets on the slate.
- * Strictly requires BOTH a posted line and a posted price from the current import.
- * Only accepts rows passing REAL inputs, known active availability, usage floor,
- * juice limit, valid edge (|edge_pp| <= 50), and positive EV (ev > 0).
- * Ranks strictly by EV descending.
+ * Strictly requires BOTH a posted line and a posted price from the current import,
+ * REAL inputs, known active availability, usage floor, juice limit,
+ * positive EV, |edge_pp| <= 50, form L5/L10 >= floor (logs required), and modelProb >= floor.
+ * Ranks survivors by EV desc (then modelProb, then edge).
  */
 export function getNbaPickOfTheDay(
   projections: NbaPlayerProjection[],
@@ -205,9 +373,10 @@ export function getNbaPickOfTheDay(
 ): PickOfTheDay | null {
   if (date) {
     if (!hasOddsImport('nba', date)) return null;
-    const cached = getCachedPickOfTheDay('nba', date);
+    const cached = getCachedPickOfTheDay('nba', date, bet);
     if (cached !== undefined) return cached;
   }
+  const gateCfg = getPotdGateConfig(bet);
   const candidates: PickOfTheDay[] = [];
 
   for (const p of projections) {
@@ -218,6 +387,11 @@ export function getNbaPickOfTheDay(
       if (!mp) continue;
       if (usageIssue('nba', m, mp.mu, mp.pm, bet) !== null) continue;
 
+      // p.recentLogs is stored oldest-first; reverse so newest game is first
+      const logsNewestFirst = (p.recentLogs && p.recentLogs.length > 0)
+        ? p.recentLogs.map(g => g.counts[m]).reverse()
+        : [];
+
       for (const line of mp.lines) {
         const entry = oddsMap[nbaOddsKey(m, p.playerId, line)];
         if (!entry || (entry.over == null && entry.under == null)) continue;
@@ -225,75 +399,72 @@ export function getNbaPickOfTheDay(
         const evaluated = evalNbaRow(p, m, line, entry, settings);
         if (!evaluated.decision.hasMarket) continue;
 
-        // Evaluate Over side: Requires posted book price on Over
         if (entry.over != null) {
           const edgePp = calculateEdgePp(evaluated.pOver, entry.over);
           const evVal = evaluated.decision.evOver ?? calculateEv(evaluated.pOver, entry.over);
-          if (edgePp !== null && evVal !== null && evVal > 0) {
-            if (juiceIssue(entry.over, bet) === null) {
-              candidates.push({
-                sport: 'nba',
-                sportLabel: 'NBA Props',
-                player: p.name,
-                team: p.team,
-                opp: p.opp,
-                market: m,
-                marketLabel: NBA_MARKET_LABEL[m] || m.toUpperCase(),
-                side: 'over',
-                line,
-                odds: entry.over,
-                modelProb: evaluated.pOver,
-                edge: edgePp,
-                ev: evVal
-              });
-            }
+          if (edgePp !== null && evVal !== null && evVal > 0 && juiceIssue(entry.over, bet) === null) {
+            const cand = buildQualifiedCandidate({
+              sport: 'nba',
+              sportLabel: 'NBA Props',
+              player: p.name,
+              team: p.team,
+              opp: p.opp,
+              market: m,
+              marketLabel: NBA_MARKET_LABEL[m] || m.toUpperCase(),
+              side: 'over',
+              line,
+              odds: entry.over,
+              modelProb: evaluated.pOver,
+              modelMu: mp.mu,
+              edge: edgePp,
+              ev: evVal
+            }, logsNewestFirst, gateCfg);
+            if (cand) candidates.push(cand);
           }
         }
 
-        // Evaluate Under side: Requires posted book price on Under
         if (entry.under != null) {
           const edgePp = calculateEdgePp(evaluated.pUnder, entry.under);
           const evVal = evaluated.decision.evUnder ?? calculateEv(evaluated.pUnder, entry.under);
-          if (edgePp !== null && evVal !== null && evVal > 0) {
-            if (juiceIssue(entry.under, bet) === null) {
-              candidates.push({
-                sport: 'nba',
-                sportLabel: 'NBA Props',
-                player: p.name,
-                team: p.team,
-                opp: p.opp,
-                market: m,
-                marketLabel: NBA_MARKET_LABEL[m] || m.toUpperCase(),
-                side: 'under',
-                line,
-                odds: entry.under,
-                modelProb: evaluated.pUnder,
-                edge: edgePp,
-                ev: evVal
-              });
-            }
+          if (edgePp !== null && evVal !== null && evVal > 0 && juiceIssue(entry.under, bet) === null) {
+            const cand = buildQualifiedCandidate({
+              sport: 'nba',
+              sportLabel: 'NBA Props',
+              player: p.name,
+              team: p.team,
+              opp: p.opp,
+              market: m,
+              marketLabel: NBA_MARKET_LABEL[m] || m.toUpperCase(),
+              side: 'under',
+              line,
+              odds: entry.under,
+              modelProb: evaluated.pUnder,
+              modelMu: mp.mu,
+              edge: edgePp,
+              ev: evVal
+            }, logsNewestFirst, gateCfg);
+            if (cand) candidates.push(cand);
           }
         }
       }
     }
   }
 
-  const best = candidates.length > 0 ? candidates.sort((a, b) => b.ev - a.ev)[0] : null;
+  const best = candidates.length > 0 ? candidates.sort(comparePotdCandidates)[0] : null;
   if (best) {
     const importMeta = date ? getOddsImportMeta('nba', date) : null;
     best.capturedAt = importMeta ? Math.max(importMeta.at, Date.now()) : Date.now();
   }
-  if (date) saveCachedPickOfTheDay('nba', date, best);
+  if (date) saveCachedPickOfTheDay('nba', date, best, bet);
   return best;
 }
 
 /**
  * NHL Pick of the Day:
  * Scans all skaters and markets ('sog' and 'pts') on the slate.
- * Strictly requires BOTH a posted line and a posted price from the current import.
- * Only accepts rows passing REAL inputs, known active availability, usage floor,
- * juice limit, valid edge (|edge_pp| <= 50), and positive EV (ev > 0).
- * Ranks strictly by EV descending.
+ * Strictly applies posted price, EV > 0, |edge| <= 50, form >= floor (logs required), and model >= floor.
+ * For the same player, prefers qualifying `sog` over `pts`; does NOT block `pts` if `pts` is their only survivor.
+ * Ranks survivors by EV desc (then modelProb, then edge).
  */
 export function getNhlPickOfTheDay(
   projections: NhlSkaterProjection[],
@@ -304,19 +475,26 @@ export function getNhlPickOfTheDay(
 ): PickOfTheDay | null {
   if (date) {
     if (!hasOddsImport('nhl', date)) return null;
-    const cached = getCachedPickOfTheDay('nhl', date);
+    const cached = getCachedPickOfTheDay('nhl', date, bet);
     if (cached !== undefined) return cached;
   }
+  const gateCfg = getPotdGateConfig(bet);
   const candidates: PickOfTheDay[] = [];
 
   for (const p of projections) {
     if (p.inputsSource !== 'REAL' || !availabilityOk(p.availability)) continue;
+
+    const sogCandidates: PickOfTheDay[] = [];
+    const ptsCandidates: PickOfTheDay[] = [];
 
     const markets: NhlMarket[] = ['sog', 'pts'];
     for (const m of markets) {
       const mp = marketOf(p, m);
       if (!mp) continue;
       if (usageIssue('nhl', m, mp.mu, null, bet) !== null) continue;
+
+      // NHL recentShots & recentPoints are stored newest-first
+      const logsNewestFirst = m === 'sog' ? p.recentShots : p.recentPoints;
 
       for (const line of mp.lines) {
         const entry = oddsMap[nhlOddsKey(m, p.playerId, line)];
@@ -325,86 +503,94 @@ export function getNhlPickOfTheDay(
         const evaluated = evalNhlRow(p, m, line, entry, settings);
         if (!evaluated || !evaluated.decision.hasMarket) continue;
 
-        // Evaluate Over side: Requires posted book price on Over
+        const bucket = m === 'sog' ? sogCandidates : ptsCandidates;
+
         if (entry.over != null) {
           const edgePp = calculateEdgePp(evaluated.pOver, entry.over);
           const evVal = evaluated.decision.evOver ?? calculateEv(evaluated.pOver, entry.over);
-          if (edgePp !== null && evVal !== null && evVal > 0) {
-            if (juiceIssue(entry.over, bet) === null) {
-              candidates.push({
-                sport: 'nhl',
-                sportLabel: 'NHL Shots+Points',
-                player: p.name,
-                team: p.team,
-                opp: p.opp,
-                market: m,
-                marketLabel: m === 'sog' ? 'Shots on Goal' : 'Points',
-                side: 'over',
-                line,
-                odds: entry.over,
-                modelProb: evaluated.pOver,
-                edge: edgePp,
-                ev: evVal
-              });
-            }
+          if (edgePp !== null && evVal !== null && evVal > 0 && juiceIssue(entry.over, bet) === null) {
+            const cand = buildQualifiedCandidate({
+              sport: 'nhl',
+              sportLabel: 'NHL Shots+Points',
+              player: p.name,
+              team: p.team,
+              opp: p.opp,
+              market: m,
+              marketLabel: m === 'sog' ? 'Shots on Goal' : 'Points',
+              side: 'over',
+              line,
+              odds: entry.over,
+              modelProb: evaluated.pOver,
+              modelMu: mp.mu,
+              edge: edgePp,
+              ev: evVal
+            }, logsNewestFirst, gateCfg);
+            if (cand) bucket.push(cand);
           }
         }
 
-        // Evaluate Under side: Requires posted book price on Under
         if (entry.under != null) {
           const edgePp = calculateEdgePp(evaluated.pUnder, entry.under);
           const evVal = evaluated.decision.evUnder ?? calculateEv(evaluated.pUnder, entry.under);
-          if (edgePp !== null && evVal !== null && evVal > 0) {
-            if (juiceIssue(entry.under, bet) === null) {
-              candidates.push({
-                sport: 'nhl',
-                sportLabel: 'NHL Shots+Points',
-                player: p.name,
-                team: p.team,
-                opp: p.opp,
-                market: m,
-                marketLabel: m === 'sog' ? 'Shots on Goal' : 'Points',
-                side: 'under',
-                line,
-                odds: entry.under,
-                modelProb: evaluated.pUnder,
-                edge: edgePp,
-                ev: evVal
-              });
-            }
+          if (edgePp !== null && evVal !== null && evVal > 0 && juiceIssue(entry.under, bet) === null) {
+            const cand = buildQualifiedCandidate({
+              sport: 'nhl',
+              sportLabel: 'NHL Shots+Points',
+              player: p.name,
+              team: p.team,
+              opp: p.opp,
+              market: m,
+              marketLabel: m === 'sog' ? 'Shots on Goal' : 'Points',
+              side: 'under',
+              line,
+              odds: entry.under,
+              modelProb: evaluated.pUnder,
+              modelMu: mp.mu,
+              edge: edgePp,
+              ev: evVal
+            }, logsNewestFirst, gateCfg);
+            if (cand) bucket.push(cand);
           }
         }
       }
     }
+
+    // Prefer sog when BOTH sog and pts qualify for the same player;
+    // do NOT block pts if pts is the only survivor for that player.
+    if (sogCandidates.length > 0) {
+      candidates.push(...sogCandidates);
+    } else if (ptsCandidates.length > 0) {
+      candidates.push(...ptsCandidates);
+    }
   }
 
-  const best = candidates.length > 0 ? candidates.sort((a, b) => b.ev - a.ev)[0] : null;
+  const best = candidates.length > 0 ? candidates.sort(comparePotdCandidates)[0] : null;
   if (best) {
     const importMeta = date ? getOddsImportMeta('nhl', date) : null;
     best.capturedAt = importMeta ? Math.max(importMeta.at, Date.now()) : Date.now();
   }
-  if (date) saveCachedPickOfTheDay('nhl', date, best);
+  if (date) saveCachedPickOfTheDay('nhl', date, best, bet);
   return best;
 }
 
 /**
  * NFL Pick of the Day:
  * Scans NFL prop snapshots.
- * Strictly requires BOTH a posted line and a posted price from the current import.
- * Only accepts rows passing BET status, real inputs, known active availability,
- * valid edge (|edge_pp| <= 50), and positive EV (ev > 0).
- * Ranks strictly by EV descending.
+ * Strictly requires posted line & price, BET status, real inputs, active availability,
+ * positive EV, |edge| <= 50, form >= floor (logs required), and model >= floor.
  */
 export function getNflPickOfTheDay(
   snapshots: NflPropSnapshot[],
   bet?: BettableConfig,
-  date?: string
+  date?: string,
+  games?: Record<string, NflGameContext> | NflGameContext[]
 ): PickOfTheDay | null {
   if (date) {
     if (!hasOddsImport('nfl', date)) return null;
-    const cached = getCachedPickOfTheDay('nfl', date);
+    const cached = getCachedPickOfTheDay('nfl', date, bet);
     if (cached !== undefined) return cached;
   }
+  const gateCfg = getPotdGateConfig(bet);
   const candidates: PickOfTheDay[] = [];
 
   for (const s of snapshots) {
@@ -414,7 +600,7 @@ export function getNflPickOfTheDay(
     if (!availabilityOk(s.availability)) continue;
 
     const rawOdds = s.lean === 'OVER' ? s.overOdds : s.underOdds;
-    if (!rawOdds || !rawOdds.trim()) continue; // Posted book price required
+    if (!rawOdds || !rawOdds.trim()) continue;
     const parsedOdds = parseOdds(rawOdds);
     if (!parsedOdds) continue;
     const oddsNum = parsedOdds.us;
@@ -425,39 +611,45 @@ export function getNflPickOfTheDay(
     const evVal = (s.ev !== null && s.ev !== undefined) ? s.ev : calculateEv(prob, oddsNum);
     if (edgePp === null || evVal === null || evVal <= 0) continue;
 
-    candidates.push({
+    const cleanOpp = resolveNflSnapshotOpp(s, games);
+    const logsNewestFirst: number[] = Array.isArray((s as any).recentReceptions)
+      ? (s as any).recentReceptions
+      : [];
+
+    const cand = buildQualifiedCandidate({
       sport: 'nfl',
       sportLabel: 'NFL Receptions',
       player: s.player,
       team: s.team,
-      opp: s.gameKey,
+      opp: cleanOpp === 'TBD' ? '' : cleanOpp,
       market: 'rec',
       marketLabel: 'Receptions',
       side: s.lean.toLowerCase() as 'over' | 'under',
       line: s.line,
       odds: oddsNum,
       modelProb: prob,
+      modelMu: s.mu,
       edge: edgePp,
       ev: evVal
-    });
+    }, logsNewestFirst, gateCfg);
+
+    if (cand) candidates.push(cand);
   }
 
-  const best = candidates.length > 0 ? candidates.sort((a, b) => b.ev - a.ev)[0] : null;
+  const best = candidates.length > 0 ? candidates.sort(comparePotdCandidates)[0] : null;
   if (best) {
     const importMeta = date ? getOddsImportMeta('nfl', date) : null;
     best.capturedAt = importMeta ? Math.max(importMeta.at, Date.now()) : Date.now();
   }
-  if (date) saveCachedPickOfTheDay('nfl', date, best);
+  if (date) saveCachedPickOfTheDay('nfl', date, best, bet);
   return best;
 }
 
 /**
  * MLB Pick of the Day:
  * Scans MLB batter rows.
- * Strictly requires BOTH a posted line and a posted price from the current import.
- * Only accepts rows passing PLAY call, real inputs, known active availability,
- * valid edge (|edge_pp| <= 50), and positive EV (ev > 0).
- * Ranks strictly by EV descending.
+ * Strictly requires posted line & price, PLAY status, real inputs, active availability,
+ * positive EV, |edge| <= 50, form >= floor (logs required), and model >= floor.
  */
 export function getMlbPickOfTheDay(
   allRows: {
@@ -467,31 +659,38 @@ export function getMlbPickOfTheDay(
     game: MlbGameMatchup;
     price: { over: string; under: string; line?: number };
   }[],
-  date?: string
+  date?: string,
+  bet?: BettableConfig
 ): PickOfTheDay | null {
   if (date) {
     if (!hasOddsImport('mlb', date)) return null;
-    const cached = getCachedPickOfTheDay('mlb', date);
+    const cached = getCachedPickOfTheDay('mlb', date, bet);
     if (cached !== undefined) return cached;
   }
+  const gateCfg = getPotdGateConfig(bet);
   const candidates: PickOfTheDay[] = [];
 
   for (const r of allRows) {
     if (r.gate.call !== 'PLAY') continue;
     if (!r.hit.inputsReal) continue;
     if (r.batter.availability === 'OUT' || r.batter.availability === 'NOT_IN_LINEUP') continue;
-    if (!r.price.over || !r.price.over.trim()) continue; // Posted book price required
+    if (!r.price.over || !r.price.over.trim()) continue;
 
     const parsedOdds = parseOdds(r.price.over);
     if (!parsedOdds) continue;
     const oddsNum = parsedOdds.us;
+    if (bet && juiceIssue(oddsNum, bet) !== null) continue;
 
     const prob = r.gate.calP;
     const edgePp = calculateEdgePp(prob, oddsNum);
     const evVal = (r.gate.ev !== null && r.gate.ev !== undefined) ? r.gate.ev : calculateEv(prob, oddsNum);
     if (edgePp === null || evVal === null || evVal <= 0) continue;
 
-    candidates.push({
+    const logsNewestFirst: number[] = Array.isArray((r.batter as any).recentHits)
+      ? (r.batter as any).recentHits
+      : [];
+
+    const cand = buildQualifiedCandidate({
       sport: 'mlb',
       sportLabel: 'MLB 0.5-Hits',
       player: r.batter.name,
@@ -503,26 +702,30 @@ export function getMlbPickOfTheDay(
       line: r.price.line !== undefined ? r.price.line : 0.5,
       odds: oddsNum,
       modelProb: prob,
+      modelMu: r.hit.raw ?? (Number.isFinite(r.hit.ba) ? r.hit.ba * (r.hit.ab || 4) : null),
       edge: edgePp,
       ev: evVal
-    });
+    }, logsNewestFirst, gateCfg);
+
+    if (cand) candidates.push(cand);
   }
 
-  const best = candidates.length > 0 ? candidates.sort((a, b) => b.ev - a.ev)[0] : null;
+  const best = candidates.length > 0 ? candidates.sort(comparePotdCandidates)[0] : null;
   if (best) {
     const importMeta = date ? getOddsImportMeta('mlb', date) : null;
     best.capturedAt = importMeta ? Math.max(importMeta.at, Date.now()) : Date.now();
   }
-  if (date) saveCachedPickOfTheDay('mlb', date, best);
+  if (date) saveCachedPickOfTheDay('mlb', date, best, bet);
   return best;
 }
 
 /**
- * Identifies the single overall best play across all 4 sports by highest EV.
+ * Identifies the single overall best play across all 4 sports using Process + gate rules.
  */
-export function getOverallBestPick(picks: (PickOfTheDay | null)[]): PickOfTheDay | null {
-  const valid = picks.filter((p): p is PickOfTheDay => p !== null && p.ev > 0 && Math.abs(p.edge) <= 50);
+export function getOverallBestPick(picks: (PickOfTheDay | null)[], bet?: BettableConfig): PickOfTheDay | null {
+  const gateCfg = getPotdGateConfig(bet);
+  const valid = picks.filter((p): p is PickOfTheDay => p !== null && passesPotdPickGates(p, gateCfg));
   if (valid.length === 0) return null;
-  valid.sort((a, b) => b.ev - a.ev);
+  valid.sort(comparePotdCandidates);
   return valid[0];
 }

@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { NflPropSnapshot, NflActualRecord, NflBetRecord } from '../../types/nfl';
 import { parseOdds } from '../../model/nfl_engine';
 import { summarizeCalibration, proportionMargin } from '../../model/calibration';
-import { normalizePlayerName } from '../../lib/nflverse';
+import { normalizePlayerName, resolveNflSnapshotOpp } from '../../lib/nflverse';
 import { AlertTriangle, Download, Upload, RotateCcw, FileText, Archive } from 'lucide-react';
 import { exportPdfNflReport } from '../../lib/pdf_report';
 import { useDisplaySettings } from '../common/DisplaySettingsContext';
@@ -182,7 +182,7 @@ export const NflScoreboard: React.FC<NflScoreboardProps> = ({
       playerId: s.id,
       name: s.player,
       team: s.team,
-      opp: s.gameKey || '—',
+      opp: resolveNflSnapshotOpp(s),
       market: 'receptions',
       line: s.line,
       lean: s.lean,
@@ -216,7 +216,7 @@ export const NflScoreboard: React.FC<NflScoreboardProps> = ({
         playerId: r.id,
         name: r.player,
         team: r.team,
-        opp: r.gameKey || '—',
+        opp: resolveNflSnapshotOpp(r),
         market: 'receptions',
         line: r.line,
         lean: r.lean,

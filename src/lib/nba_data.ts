@@ -202,7 +202,7 @@ export function applyNbaInjuries(players: NbaPlayerSnapshot[], injuries: NbaInju
 export function boxLinesFor(rows: NbaBoxRow[], dates: string[]): NbaBoxLine[] {
   const want = new Set(dates);
   return rows.filter(r => want.has(r.date)).map(r => ({
-    gameId: r.gameId, date: r.date, playerId: r.playerId, minutes: r.minutes, dnp: r.dnp, actual: r.counts
+    gameId: r.gameId, date: r.date, playerId: r.playerId, name: r.name, team: r.team, minutes: r.minutes, dnp: r.dnp, actual: r.counts
   }));
 }
 
@@ -247,9 +247,9 @@ export async function fetchNbaState(date: string): Promise<(NbaState & { season:
   } catch (e) { console.warn('NBA state fetch failed', e); return null; }
 }
 
-export async function fetchNbaSchedule(date: string): Promise<NbaGame[] | null> {
+export async function fetchNbaSchedule(date: string, refresh = false): Promise<NbaGame[] | null> {
   try {
-    const res = await fetch(`/api/nba/schedule?date=${date}`);
+    const res = await fetch(`/api/nba/schedule?date=${date}${refresh ? '&refresh=1' : ''}`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return parseEspnNbaScoreboard(await res.json());
   } catch (e) { console.warn('NBA schedule fetch failed', e); return null; }
@@ -264,9 +264,9 @@ export async function fetchNbaInjuries(): Promise<NbaInjury[] | null> {
   } catch (e) { console.warn('NBA injuries fetch failed', e); return null; }
 }
 
-export async function fetchNbaActuals(dates: string[]): Promise<NbaBoxLine[] | null> {
+export async function fetchNbaActuals(dates: string[], refresh = false): Promise<NbaBoxLine[] | null> {
   try {
-    const res = await fetch(`/api/nba/actuals?dates=${dates.join(',')}`);
+    const res = await fetch(`/api/nba/actuals?dates=${dates.join(',')}${refresh ? '&refresh=1' : ''}`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return (await res.json()).lines as NbaBoxLine[];
   } catch (e) { console.warn('NBA actuals fetch failed', e); return null; }

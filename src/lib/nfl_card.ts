@@ -4,6 +4,7 @@ import { CardRow, LABELS, Outcome, gradeCardRows, summarizeCard } from './card_c
 import { baselineSnapshot, NflImportContext } from './nfl_import';
 import { normalizePlayerName } from './nflverse';
 import type { NflGradesPayload } from './live_nfl';
+import { extractFormLock } from './form_gates';
 
 export const NFL_MARKETS = ['rec'];
 export const NFL_MARKET_LABEL: Record<string, string> = { rec: 'Receptions' };
@@ -31,11 +32,13 @@ export function captureNflCard(
         const s = baselineSnapshot(p, g, ctx);
         const avail = s.availability ?? 'UNKNOWN';
         if (NOT_PLAYING.has(avail) || !Number.isFinite(s.mu) || !(s.alpha > 0)) continue;
+        const formAtLock = extractFormLock(p.recentReceptions, s.line, s.lean);
         out.push({
           id, date, capturedAt: now, gameId: g.id, market: 'rec', playerId: normalizePlayerName(p.name), name: p.name, team: p.team,
           opp: p.team === g.home ? g.away : g.home, mu: s.mu, r: 1 / s.alpha, line: s.line, lean: s.lean,
           pOver: s.p_over / Math.max(1e-9, 1 - (s.p_push ?? 0)), pm: null, avg: p.season_avg > 0 ? p.season_avg : null,
-          inputs: s.inputsSource ?? 'UNKNOWN', avail, result: null, actual: null, minutes: null, err: null, season: g.season, week: g.week
+          inputs: s.inputsSource ?? 'UNKNOWN', avail, result: null, actual: null, minutes: null, err: null, season: g.season, week: g.week,
+          ...(formAtLock ? { formAtLock } : {})
         });
       }
     }

@@ -70,6 +70,16 @@ export interface NhlContextAdjustment {
   impactPct: number; // e.g. -8 for -8%, +12 for +12%
 }
 
+export function formatContextImpactPct(impactPct: number): string {
+  const rounded = Math.round(impactPct);
+  return `${rounded > 0 ? '+' : ''}${rounded}%`;
+}
+
+export function formatContextAdjustmentChip(ca: NhlContextAdjustment): string {
+  const pctStr = formatContextImpactPct(ca.impactPct);
+  return /%\s*$/.test(ca.label) ? ca.label : `${ca.label} ${pctStr}`;
+}
+
 export interface NhlContextResult {
   totalFactor: number;
   adjustments: NhlContextAdjustment[];
