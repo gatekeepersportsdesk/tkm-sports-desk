@@ -438,6 +438,7 @@ export const NbaDesk: React.FC<Props> = ({
         cardRows={cardRows}
         onAddToTicket={onAddToTicket}
         onTriggerGrade={onTriggerGrade}
+        onLogBet={onLogBet}
       />
 
       {/* Search, Sorting and Pagination Toolbar */}

@@ -21,7 +21,10 @@ import {
   sweepPendingPickerGrades,
   getSweepTargetDates,
   countPendingPickerPlays,
-  POTD_SNAPSHOT_VERSION
+  POTD_SNAPSHOT_VERSION,
+  unlockPickerSnapshot,
+  restoreOriginalPickerSnapshot,
+  formatLockTime
 } from './picker_grading';
 import { PlayItem } from '../components/common/TodaysPlaysSection';
 import { CardRow } from './card_core';
@@ -1069,6 +1072,252 @@ test('picker_grading: overrides stale Finnie POTD crown in today pending snapsho
 
   clearDailyPickerSnapshot(sport, today);
 });
+
+test('picker_grading: EDGE list locking snapshots exact plays at view time, freezes membership against later refreshes, preserves official plays for grading on unlock/restore', () => {
+  const sport = 'nhl';
+  const testDate = '2026-12-05';
+  clearDailyPickerSnapshot(sport, testDate);
+
+  const strongForm = computePlayerCardForm([3, 2, 4, 3, 2, 3, 2, 3, 2, 3], 1.5, 'OVER'); // L5=100%, L10=100%
+  const brobergForm = computePlayerCardForm([1, 1, 0, 1, 1, 0, 1, 0, 1, 1], 0.5, 'OVER'); // L5=80%, L10=70%
+
+  // 1. Initial 08:34 plays: Holmstrom + Broberg
+  const plays0834: PlayItem[] = [
+    {
+      id: 'holmstrom_sog',
+      player: 'Simon Holmstrom',
+      team: 'NYI',
+      opp: 'CAR',
+      market: 'sog',
+      side: 'OVER',
+      line: 1.5,
+      odds: -120,
+      prob: 0.63,
+      edge: 8.2,
+      modelMu: 2.1,
+      hasOdds: true,
+      hasMarket: true,
+      form: strongForm
+    },
+    {
+      id: 'broberg_pts',
+      player: 'Philip Broberg',
+      team: 'STL',
+      opp: 'CHI',
+      market: 'pts',
+      side: 'OVER',
+      line: 0.5,
+      odds: +110,
+      prob: 0.61,
+      edge: 6.5,
+      modelMu: 0.8,
+      hasOdds: true,
+      hasMarket: true,
+      form: brobergForm
+    }
+  ];
+
+  // User first views or copies EDGE card at 08:34
+  const snap0834 = freezePickerSnapshot(sport, testDate, plays0834, 0.58, false, null, { enforceForm: true });
+  assert.ok(snap0834);
+  assert.strictEqual(snap0834.isLocked, true);
+  assert.ok(snap0834.lockedAt && snap0834.lockedAt > 0);
+  assert.ok(snap0834.lockedAtFormatted && /^\d{2}:\d{2}$/.test(snap0834.lockedAtFormatted));
+  assert.strictEqual(snap0834.plays.length, 2);
+  assert.strictEqual(snap0834.originalPlays?.length, 2);
+  assert.ok(snap0834.plays.some(p => p.player === 'Simon Holmstrom'));
+  assert.ok(snap0834.plays.some(p => p.player === 'Philip Broberg'));
+
+  const initialLockTime = snap0834.lockedAtFormatted;
+
+  // 2. Later at 10:44, the model re-runs or filters change, producing 3 different plays
+  const mcdavidForm = computePlayerCardForm([4, 3, 5, 4, 3, 4, 3, 4, 3, 4], 2.5, 'OVER');
+  const plays1044: PlayItem[] = [
+    {
+      id: 'mcdavid_sog',
+      player: 'Connor McDavid',
+      team: 'EDM',
+      opp: 'TOR',
+      market: 'sog',
+      side: 'OVER',
+      line: 2.5,
+      odds: -115,
+      prob: 0.65,
+      edge: 9.0,
+      modelMu: 3.5,
+      hasOdds: true,
+      hasMarket: true,
+      form: mcdavidForm
+    },
+    {
+      id: 'draisaitl_sog',
+      player: 'Leon Draisaitl',
+      team: 'EDM',
+      opp: 'TOR',
+      market: 'sog',
+      side: 'OVER',
+      line: 2.5,
+      odds: -110,
+      prob: 0.62,
+      edge: 7.5,
+      modelMu: 3.2,
+      hasOdds: true,
+      hasMarket: true,
+      form: mcdavidForm
+    },
+    {
+      id: 'matthews_sog',
+      player: 'Auston Matthews',
+      team: 'TOR',
+      opp: 'EDM',
+      market: 'sog',
+      side: 'OVER',
+      line: 3.5,
+      odds: -105,
+      prob: 0.60,
+      edge: 6.8,
+      modelMu: 4.1,
+      hasOdds: true,
+      hasMarket: true,
+      form: mcdavidForm
+    }
+  ];
+
+  // Routine live refresh calls freezePickerSnapshot without forceOverwrite:
+  // Must NOT add new plays or drop Holmstrom + Broberg!
+  const snapAfterRefresh = freezePickerSnapshot(sport, testDate, plays1044, 0.58, false, null, { enforceForm: true });
+  assert.ok(snapAfterRefresh);
+  assert.strictEqual(snapAfterRefresh.isLocked, true);
+  assert.strictEqual(snapAfterRefresh.plays.length, 2);
+  assert.strictEqual(snapAfterRefresh.lockedAtFormatted, initialLockTime);
+  assert.ok(snapAfterRefresh.plays.some(p => p.player === 'Simon Holmstrom'));
+  assert.ok(snapAfterRefresh.plays.some(p => p.player === 'Philip Broberg'));
+  assert.ok(!snapAfterRefresh.plays.some(p => p.player === 'Connor McDavid'));
+
+  // 3. User clicks "Unlock / refresh EDGE" to inspect live lines
+  const unlockedSnap = unlockPickerSnapshot(sport, testDate);
+  assert.ok(unlockedSnap);
+  assert.strictEqual(unlockedSnap.isLocked, false);
+  assert.strictEqual(unlockedSnap.originalPlays?.length, 2);
+  assert.strictEqual(unlockedSnap.originalLockedAtFormatted, initialLockTime);
+
+  // While unlocked, user locks the refreshed card (forceOverwrite)
+  const lockedRefreshed = freezePickerSnapshot(sport, testDate, plays1044, 0.58, true, null, { enforceForm: true });
+  assert.ok(lockedRefreshed);
+  assert.strictEqual(lockedRefreshed.plays.length, 3);
+  // Crucially, originalPlays from 08:34 is retained forever for honest grading!
+  assert.strictEqual(lockedRefreshed.originalPlays?.length, 2);
+  assert.ok(lockedRefreshed.originalPlays?.some(p => p.player === 'Simon Holmstrom'));
+  assert.ok(lockedRefreshed.originalPlays?.some(p => p.player === 'Philip Broberg'));
+
+  // 4. Grade the card against game results:
+  // Simon Holmstrom had 3 shots (OVER 1.5 -> HIT)
+  // Philip Broberg had 0 points (OVER 0.5 -> MISS)
+  // Connor McDavid had 4 shots (OVER 2.5 -> HIT)
+  const cardRows: CardRow[] = [
+    {
+      id: 'h1',
+      date: testDate,
+      capturedAt: Date.now(),
+      gameId: 'g1',
+      market: 'shots',
+      playerId: 10,
+      name: 'Simon Holmstrom',
+      team: 'NYI',
+      opp: 'CAR',
+      mu: 2.1,
+      r: 8,
+      line: 1.5,
+      lean: 'OVER',
+      pOver: 0.63,
+      pm: 20,
+      avg: 2.0,
+      inputs: 'REAL',
+      avail: 'ACTIVE',
+      result: 'HIT',
+      actual: 3,
+      minutes: 18,
+      err: 0.9
+    },
+    {
+      id: 'b1',
+      date: testDate,
+      capturedAt: Date.now(),
+      gameId: 'g2',
+      market: 'points',
+      playerId: 11,
+      name: 'Philip Broberg',
+      team: 'STL',
+      opp: 'CHI',
+      mu: 0.8,
+      r: 8,
+      line: 0.5,
+      lean: 'OVER',
+      pOver: 0.61,
+      pm: 20,
+      avg: 0.7,
+      inputs: 'REAL',
+      avail: 'ACTIVE',
+      result: 'MISS',
+      actual: 0,
+      minutes: 21,
+      err: -0.8
+    },
+    {
+      id: 'm1',
+      date: testDate,
+      capturedAt: Date.now(),
+      gameId: 'g3',
+      market: 'shots',
+      playerId: 12,
+      name: 'Connor McDavid',
+      team: 'EDM',
+      opp: 'TOR',
+      mu: 3.5,
+      r: 8,
+      line: 2.5,
+      lean: 'OVER',
+      pOver: 0.65,
+      pm: 22,
+      avg: 3.8,
+      inputs: 'REAL',
+      avail: 'ACTIVE',
+      result: 'HIT',
+      actual: 4,
+      minutes: 22,
+      err: 0.5
+    }
+  ];
+
+  gradePickerWithCardRows(sport, cardRows);
+
+  // 5. Historical inspection and grading evaluate the official locked snapshot (Holmstrom & Broberg)
+  const inspected = getPickerPlaysForInspection(sport, 'today', testDate);
+  assert.strictEqual(inspected.length, 2);
+  const holmstromGraded = inspected.find(p => p.player === 'Simon Holmstrom');
+  const brobergGraded = inspected.find(p => p.player === 'Philip Broberg');
+  assert.strictEqual(holmstromGraded?.result, 'HIT');
+  assert.strictEqual(holmstromGraded?.actual, 3);
+  assert.strictEqual(brobergGraded?.result, 'MISS');
+  assert.strictEqual(brobergGraded?.actual, 0);
+
+  const perf = getPickerPerformance(sport, 'today', testDate);
+  assert.strictEqual(perf.edge.hits, 1);
+  assert.strictEqual(perf.edge.misses, 1);
+  assert.strictEqual(perf.edge.decided, 2);
+  assert.strictEqual(perf.edge.hitRate, 50);
+
+  // 6. User clicks "Restore Locked Card" -> restores Holmstrom and Broberg as the active plays
+  const restoredSnap = restoreOriginalPickerSnapshot(sport, testDate);
+  assert.ok(restoredSnap);
+  assert.strictEqual(restoredSnap.isLocked, true);
+  assert.strictEqual(restoredSnap.plays.length, 2);
+  assert.ok(restoredSnap.plays.some(p => p.player === 'Simon Holmstrom'));
+  assert.ok(restoredSnap.plays.some(p => p.player === 'Philip Broberg'));
+
+  clearDailyPickerSnapshot(sport, testDate);
+});
+
 
 
 

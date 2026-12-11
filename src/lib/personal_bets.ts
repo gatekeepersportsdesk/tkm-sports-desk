@@ -12,6 +12,17 @@ export type BetSport = 'nba' | 'nhl' | 'nfl' | 'mlb';
 export type BetSide = 'OVER' | 'UNDER';
 export type BetResult = 'HIT' | 'MISS' | 'PUSH' | 'VOID' | 'PENDING';
 
+export interface PersonalBetLeg {
+  sport: BetSport;
+  player: string;
+  team?: string;
+  opp?: string;
+  market: string;
+  side: BetSide;
+  line: number;
+  odds?: number;
+}
+
 export interface PersonalBet {
   id: string;
   date: string; // YYYY-MM-DD
@@ -28,9 +39,26 @@ export interface PersonalBet {
   result: BetResult;
   actual?: number | null; // actual stat outcome if known
   notes?: string;
-  source?: 'manual' | 'desk_action' | 'import_csv' | 'import_json';
+  source?: 'manual' | 'desk_action' | 'import_csv' | 'import_json' | 'potd_parlay' | 'ticket_builder';
   createdAt: number;
   gradedAt?: number | null;
+
+  // Actual-money and parlay financial tracking
+  stakeType?: 'cash' | 'bonus'; // 'cash' (default) or 'bonus'
+  stakeCents?: number; // Integer cents of cash stake (e.g. 25, 50, 100, 500)
+  promoStakeCents?: number; // Integer cents of bonus/promo stake (uses $0 user cash)
+  payoutCents?: number | null; // Actual total cash returned from sportsbook including returned stake
+  isParlay?: boolean;
+  legs?: PersonalBetLeg[];
+}
+
+export interface BetFinancials {
+  isCurrency: boolean;
+  stakeDollars: number;
+  promoDollars: number;
+  returnedDollars: number | null;
+  netPnlDollars: number | null;
+  isBonus: boolean;
 }
 
 export interface PersonalBetsSummary {
@@ -46,6 +74,13 @@ export interface PersonalBetsSummary {
   settledStaked: number; // units risked on settled bets
   netUnits: number; // total profit / loss in units
   roi: number; // netUnits / settledStaked * 100 (%)
+
+  // Actual cash totals (in dollars)
+  cashStakedTotalDollars: number;
+  pendingCashStakeDollars: number;
+  cashReturnedSettledDollars: number;
+  settledNetCashPnlDollars: number;
+  bonusReturnedDollars: number;
 }
 
 export const PERSONAL_BETS_STORAGE_KEY = 'gatekeep_personal_bets_v1';
@@ -62,6 +97,87 @@ export function calcAmericanProfitMultiplier(odds: number): number {
     return odds / 100;
   }
   return 100 / Math.abs(odds);
+}
+
+/**
+ * Calculates exact actual-money financials (in dollars) for a bet.
+ * Handles cash vs bonus stakes, integer cents, and confirmed sportsbook payouts.
+ */
+export function calcBetFinancials(bet: PersonalBet, unitValueDollars: number = 5): BetFinancials {
+  const isBonus = bet.stakeType === 'bonus';
+  const hasRecordedCash = bet.stakeCents !== undefined || bet.promoStakeCents !== undefined;
+
+  // Cash stake: 0 for bonus bets!
+  let stakeDollars = 0;
+  let promoDollars = 0;
+
+  if (isBonus) {
+    stakeDollars = 0; // Uses $0 of user cash
+    promoDollars = (bet.promoStakeCents ?? bet.stakeCents ?? 200) / 100;
+  } else {
+    if (bet.stakeCents !== undefined) {
+      stakeDollars = bet.stakeCents / 100;
+    } else {
+      stakeDollars = (bet.stake ?? 1.0) * unitValueDollars;
+    }
+  }
+
+  if (bet.result === 'PENDING') {
+    return {
+      isCurrency: hasRecordedCash,
+      stakeDollars,
+      promoDollars,
+      returnedDollars: null,
+      netPnlDollars: null,
+      isBonus
+    };
+  }
+
+  // Settled calculations
+  let returnedDollars = 0;
+  let netPnlDollars = 0;
+
+  if (bet.payoutCents !== null && bet.payoutCents !== undefined) {
+    // Confirmed sportsbook payout entered by user: total cash returned, including any returned stake
+    returnedDollars = bet.payoutCents / 100;
+    netPnlDollars = returnedDollars - stakeDollars;
+  } else {
+    // Calculated from odds
+    const odds = bet.odds !== 0 && Number.isFinite(bet.odds) ? bet.odds : -110;
+    const mult = calcAmericanProfitMultiplier(odds);
+
+    if (isBonus) {
+      if (bet.result === 'HIT') {
+        const profit = promoDollars * mult;
+        returnedDollars = Math.round(profit * 100) / 100;
+        netPnlDollars = returnedDollars; // since stakeDollars is 0
+      } else {
+        returnedDollars = 0;
+        netPnlDollars = 0;
+      }
+    } else {
+      if (bet.result === 'HIT') {
+        const profit = stakeDollars * mult;
+        returnedDollars = Math.round((stakeDollars + profit) * 100) / 100;
+        netPnlDollars = Math.round(profit * 100) / 100;
+      } else if (bet.result === 'MISS') {
+        returnedDollars = 0;
+        netPnlDollars = -stakeDollars;
+      } else {
+        returnedDollars = stakeDollars;
+        netPnlDollars = 0;
+      }
+    }
+  }
+
+  return {
+    isCurrency: hasRecordedCash,
+    stakeDollars,
+    promoDollars,
+    returnedDollars: Math.round(returnedDollars * 100) / 100,
+    netPnlDollars: Math.round(netPnlDollars * 100) / 100,
+    isBonus
+  };
 }
 
 /**
@@ -93,7 +209,7 @@ export function calcBetPnl(bet: Pick<PersonalBet, 'result' | 'odds' | 'stake'>):
 /**
  * Calculates running totals, win rate, and ROI across a collection of bets.
  */
-export function summarizePersonalBets(bets: PersonalBet[]): PersonalBetsSummary {
+export function summarizePersonalBets(bets: PersonalBet[], unitValueDollars: number = 5): PersonalBetsSummary {
   let totalBets = bets.length;
   let settledBets = 0;
   let pendingBets = 0;
@@ -105,25 +221,45 @@ export function summarizePersonalBets(bets: PersonalBet[]): PersonalBetsSummary 
   let settledStaked = 0;
   let netUnits = 0;
 
+  let cashStakedTotalDollars = 0;
+  let pendingCashStakeDollars = 0;
+  let cashReturnedSettledDollars = 0;
+  let settledNetCashPnlDollars = 0;
+  let bonusReturnedDollars = 0;
+
   for (const b of bets) {
     const stake = Number.isFinite(b.stake) && b.stake > 0 ? b.stake : 1.0;
     totalStaked += stake;
 
+    const fin = calcBetFinancials(b, unitValueDollars);
+
     if (b.result === 'PENDING') {
       pendingBets++;
-    } else {
-      settledBets++;
-      settledStaked += stake;
-      if (b.result === 'HIT') hits++;
-      else if (b.result === 'MISS') misses++;
-      else if (b.result === 'PUSH') pushes++;
-      else if (b.result === 'VOID') voids++;
-
-      const pnl = b.pnl ?? calcBetPnl(b);
-      if (pnl !== null) {
-        netUnits += pnl;
+      if (!fin.isBonus) {
+        pendingCashStakeDollars += fin.stakeDollars;
+        cashStakedTotalDollars += fin.stakeDollars;
       }
+      continue;
     }
+
+    settledBets++;
+    settledStaked += stake;
+    const pnl = b.pnl !== undefined && b.pnl !== null ? b.pnl : (calcBetPnl(b) ?? 0);
+    netUnits += pnl;
+
+    if (!fin.isBonus) {
+      cashStakedTotalDollars += fin.stakeDollars;
+      cashReturnedSettledDollars += (fin.returnedDollars ?? 0);
+      settledNetCashPnlDollars += (fin.netPnlDollars ?? 0);
+    } else {
+      bonusReturnedDollars += (fin.returnedDollars ?? 0);
+      settledNetCashPnlDollars += (fin.netPnlDollars ?? 0);
+    }
+
+    if (b.result === 'HIT') hits++;
+    else if (b.result === 'MISS') misses++;
+    else if (b.result === 'PUSH') pushes++;
+    else if (b.result === 'VOID') voids++;
   }
 
   const decided = hits + misses;
@@ -142,7 +278,12 @@ export function summarizePersonalBets(bets: PersonalBet[]): PersonalBetsSummary 
     totalStaked: Math.round(totalStaked * 100) / 100,
     settledStaked: Math.round(settledStaked * 100) / 100,
     netUnits: Math.round(netUnits * 100) / 100,
-    roi: Math.round(roi * 10) / 10
+    roi: Math.round(roi * 10) / 10,
+    cashStakedTotalDollars: Math.round(cashStakedTotalDollars * 100) / 100,
+    pendingCashStakeDollars: Math.round(pendingCashStakeDollars * 100) / 100,
+    cashReturnedSettledDollars: Math.round(cashReturnedSettledDollars * 100) / 100,
+    settledNetCashPnlDollars: Math.round(settledNetCashPnlDollars * 100) / 100,
+    bonusReturnedDollars: Math.round(bonusReturnedDollars * 100) / 100
   };
 }
 
@@ -192,6 +333,10 @@ export function createPersonalBet(draft: Partial<PersonalBet>): PersonalBet {
   const notes = draft.notes || '';
   const actual = draft.actual !== undefined ? draft.actual : null;
 
+  const isBonus = draft.stakeType === 'bonus';
+  const stakeCents = isBonus ? 0 : (draft.stakeCents !== undefined ? draft.stakeCents : Math.round(stake * 500));
+  const promoStakeCents = isBonus ? (draft.promoStakeCents ?? draft.stakeCents ?? 200) : undefined;
+
   const bet: PersonalBet = {
     id,
     date,
@@ -210,7 +355,69 @@ export function createPersonalBet(draft: Partial<PersonalBet>): PersonalBet {
     source: draft.source || 'manual',
     createdAt: draft.createdAt || Date.now(),
     gradedAt: draft.gradedAt || (result !== 'PENDING' ? Date.now() : null),
-    pnl: draft.pnl !== undefined ? draft.pnl : null
+    pnl: draft.pnl !== undefined ? draft.pnl : null,
+    stakeType: draft.stakeType || 'cash',
+    stakeCents,
+    promoStakeCents,
+    payoutCents: draft.payoutCents !== undefined ? draft.payoutCents : null,
+    isParlay: Boolean(draft.isParlay),
+    legs: draft.legs ? [...draft.legs] : undefined
+  };
+
+  bet.pnl = calcBetPnl(bet);
+  return bet;
+}
+
+/**
+ * Creates a single placed parlay wager with attached legs and combined odds.
+ */
+export function createParlayBet(params: {
+  legs: PersonalBetLeg[];
+  combinedOdds?: number;
+  odds?: number;
+  stake?: number;
+  stakeType?: 'cash' | 'bonus';
+  stakeCents?: number;
+  promoStakeCents?: number;
+  payoutCents?: number | null;
+  result?: BetResult;
+  sport?: BetSport;
+  date?: string;
+  source?: PersonalBet['source'];
+  notes?: string;
+}): PersonalBet {
+  const sport = params.sport || (params.legs[0]?.sport ?? 'nhl');
+  const date = params.date || new Date().toISOString().split('T')[0];
+  const legSummary = params.legs.map(l => `${l.player} ${l.side} ${l.line} ${l.market}`).join(' + ');
+  const player = `${params.legs.length}-Leg Parlay: ${params.legs.map(l => l.player).join(', ')}`;
+
+  const isBonus = params.stakeType === 'bonus';
+  const stakeCents = isBonus ? 0 : (params.stakeCents ?? (params.stake ? Math.round(params.stake * 500) : 100));
+  const promoStakeCents = isBonus ? (params.promoStakeCents ?? (params.stakeCents || 200)) : undefined;
+  const result: BetResult = params.result || 'PENDING';
+  const odds = params.combinedOdds ?? params.odds ?? 100;
+
+  const bet: PersonalBet = {
+    id: `pb_parlay_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    date,
+    sport,
+    player,
+    market: 'parlay',
+    side: 'OVER',
+    line: params.legs.length,
+    odds,
+    stake: params.stake ?? 1.0,
+    result,
+    actual: null,
+    notes: params.notes || legSummary,
+    source: params.source || 'potd_parlay',
+    createdAt: Date.now(),
+    isParlay: true,
+    legs: [...params.legs],
+    stakeType: params.stakeType || 'cash',
+    stakeCents,
+    promoStakeCents,
+    payoutCents: params.payoutCents !== undefined ? params.payoutCents : null
   };
 
   bet.pnl = calcBetPnl(bet);

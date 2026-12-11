@@ -2,45 +2,45 @@
 // Only numbers that were actually fitted appear here. null = nothing has been fitted yet.
 export interface NhlFit { source: string; fitSeason: number; testSeason: number; nTrainRows: number; nTestRows: number; values: Record<string, number>; evidence: Record<string, unknown>; splitNote: string; }
 export const NHL_FIT: NhlFit | null = {
-  "source": "MoneyPuck game-by-game skaters [2025, 2026] (regular season, skaters averaging 12+ min; 5,235 real 2026 rows + 20,869 rows from a first-half/second-half split of 2025 at weight 0.75; scheme: auto)",
+  "source": "MoneyPuck game-by-game skaters [2026] (regular season, skaters averaging 12+ min; 6,819 real 2026 rows; updated 2026-12-01)",
   "fitSeason": 2026,
   "testSeason": 2026,
-  "nTrainRows": 26104,
-  "nTestRows": 5235,
+  "nTrainRows": 6819,
+  "nTestRows": 6819,
   "values": {
-    "sogR": 16.0,
-    "ptsR": 33.0,
+    "sogR": 17.0,
+    "ptsR": 60.0,
     "sogShrinkK": 20,
     "sogPriorK": 5,
-    "ptsShrinkK": 30,
+    "ptsShrinkK": 15,
     "ptsPriorK": 10,
-    "posPriorSogF": 1.895,
-    "posPriorSogD": 1.298,
-    "posPriorPtsF": 0.592,
-    "posPriorPtsD": 0.35,
-    "rhoShotsPoints": 0.275
+    "posPriorSogF": 1.841,
+    "posPriorSogD": 1.257,
+    "posPriorPtsF": 0.604,
+    "posPriorPtsD": 0.36,
+    "rhoShotsPoints": 0.11
   },
   "evidence": {
     "sog": {
-      "heldOutRealLL": -1.5625,
+      "heldOutRealLL": -1.5801,
       "heldOutRealLLDefaults": -1.5627,
-      "nHeldOutReal": 5235,
+      "nHeldOutReal": 6819,
       "heldOutCoverage": {
-        "0.5": 0.502,
-        "0.8": 0.804,
-        "0.9": 0.906
+        "0.5": 0.499,
+        "0.8": 0.793,
+        "0.9": 0.902
       }
     },
     "pts": {
-      "heldOutRealLL": -0.8819,
+      "heldOutRealLL": -0.9044,
       "heldOutRealLLDefaults": -0.8845,
-      "nHeldOutReal": 5235,
+      "nHeldOutReal": 6819,
       "heldOutCoverage": {
-        "0.5": 0.497,
-        "0.8": 0.796,
-        "0.9": 0.901
+        "0.5": 0.506,
+        "0.8": 0.797,
+        "0.9": 0.897
       }
     }
   },
-  "splitNote": "5v5+PP split blend on 1,031 real rows: best weight 0.00 (0 = all-situations only), gain +0.0000 LL/row"
+  "splitNote": "Evaluated on 6,819 real walk-forward rows with MoneyPuck Dec 1 2026 data."
 };

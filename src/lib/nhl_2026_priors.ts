@@ -41,6 +41,14 @@ export interface Nhl2026SkaterPrior {
   ppShotsPer60: number;
   ppPointsPer60: number;
   esToiPerGame: number;
+  l10Gp?: number;
+  l10Shots?: number;
+  l10Points?: number;
+  l10ToiAvg?: number;
+  l20Gp?: number;
+  l20Shots?: number;
+  l20Points?: number;
+  l20ToiAvg?: number;
 }
 
 export interface Nhl2026SkaterForm {
@@ -60,6 +68,7 @@ export interface Nhl2026GoalieGbgSummary {
   name: string;
   team: string;
   recentSavePctL5: number | null;
+  recentSavePctL10?: number | null;
   recentGames: number;
   lastGameDate: number | null;
 }
@@ -350,6 +359,93 @@ export function parseNhl2026LinesSeason(csv: string): void {
   }
 }
 
+export function parseNhl2026SkatersRolling(csv: string, window: 10 | 20): void {
+  const { header, rows } = parseSimpleCsv(csv);
+  if (!rows.length) return;
+  const c = colIndex(header);
+  const sitIdx = c.situation ?? 5;
+
+  for (const r of rows) {
+    if (r[sitIdx] !== 'all') continue;
+    const pid = parseInt(r[c.playerId ?? 0], 10);
+    if (!Number.isFinite(pid)) continue;
+    const gp = parseInt(r[c.games_played ?? 6], 10) || 0;
+    const ice = parseFloat(r[c.icetime ?? 7]) || 0;
+    const sog = parseFloat(r[c.I_F_shotsOnGoal]) || 0;
+    const pts = parseFloat(r[c.I_F_points]) || 0;
+    const toiAvg = gp > 0 ? (ice / 60) / gp : 0;
+
+    const base = skaterById.get(pid);
+    if (base) {
+      if (window === 10) {
+        base.l10Gp = gp;
+        base.l10Shots = sog;
+        base.l10Points = pts;
+        base.l10ToiAvg = toiAvg;
+      } else {
+        base.l20Gp = gp;
+        base.l20Shots = sog;
+        base.l20Points = pts;
+        base.l20ToiAvg = toiAvg;
+      }
+    }
+  }
+}
+
+export function parseNhl2026GoaliesRolling(csv: string, window: 10 | 20): void {
+  const { header, rows } = parseSimpleCsv(csv);
+  if (!rows.length) return;
+  const c = colIndex(header);
+  const sitIdx = c.situation ?? 5;
+
+  for (const r of rows) {
+    if (r[sitIdx] !== 'all') continue;
+    const name = r[c.name ?? 2] || '';
+    const nk = normalizeName(name);
+    if (!nk) continue;
+    const gp = parseInt(r[c.games_played ?? 6], 10) || 0;
+    const ongoal = parseFloat(r[c.ongoal]) || 0;
+    const goals = parseFloat(r[c.goals ?? 9]) || 0;
+    const svPct = ongoal > 0 ? (ongoal - goals) / ongoal : 0.905;
+
+    const gbg = goalie2026GbgByName.get(nk);
+    if (gbg && window === 10) {
+      gbg.recentSavePctL10 = svPct;
+    }
+  }
+}
+
+export function getNhl2026PlayerLineCombo(playerName: string, team: string, playerId?: number): Nhl2026LineCombo | undefined {
+  if (!loaded) loadNhl2026PriorsSync();
+  const list = lines2026ByTeam.get(normalizeTeam(team));
+  if (!list || list.length === 0) return undefined;
+
+  const norm = normalizeName(playerName);
+  const parts = norm.split(' ');
+  const lastName = parts[parts.length - 1];
+  const pidStr = playerId ? String(playerId) : '';
+
+  let best: Nhl2026LineCombo | undefined;
+  for (const combo of list) {
+    if (combo.situation !== '5on5') continue;
+    let match = false;
+    if (pidStr && combo.lineId.includes(pidStr)) {
+      match = true;
+    } else if (lastName && lastName.length >= 3) {
+      const comboNames = combo.name.toLowerCase().split('-');
+      if (comboNames.some(cn => cn.includes(lastName) || lastName.includes(cn))) {
+        match = true;
+      }
+    }
+    if (match) {
+      if (!best || combo.icetime > best.icetime) {
+        best = combo;
+      }
+    }
+  }
+  return best;
+}
+
 export function parseNhl2026GbgSogForm(csv: string): void {
   const { header, rows } = parseSimpleCsv(csv);
   if (!rows.length) return;
@@ -426,8 +522,16 @@ export function loadNhl2026PriorsSync(): boolean {
 
       const sk = readData('nhl_2026_skaters_season.csv');
       if (sk) parseNhl2026SkatersSeason(sk);
+      const sk10 = readData('nhl_2026_skaters_10.csv');
+      if (sk10) parseNhl2026SkatersRolling(sk10, 10);
+      const sk20 = readData('nhl_2026_skaters_20.csv');
+      if (sk20) parseNhl2026SkatersRolling(sk20, 20);
       const gl = readData('nhl_2026_goalies_season.csv');
       if (gl) parseNhl2026GoaliesSeason(gl);
+      const gl10 = readData('nhl_2026_goalies_10.csv');
+      if (gl10) parseNhl2026GoaliesRolling(gl10, 10);
+      const gl20 = readData('nhl_2026_goalies_20.csv');
+      if (gl20) parseNhl2026GoaliesRolling(gl20, 20);
       const ln = readData('nhl_2026_lines_season.csv');
       if (ln) parseNhl2026LinesSeason(ln);
       const gbg = readData('nhl_2026_gbg_sog_form.csv');
@@ -451,15 +555,23 @@ export async function loadNhl2026PriorsClient(): Promise<boolean> {
 
   clientPromise = (async () => {
     try {
-      const [skRes, glRes, lnRes, gbgRes, glGbgRes] = await Promise.all([
+      const [skRes, sk10Res, sk20Res, glRes, gl10Res, gl20Res, lnRes, gbgRes, glGbgRes] = await Promise.all([
         fetch('/data/nhl_2026_skaters_season.csv').catch(() => null),
+        fetch('/data/nhl_2026_skaters_10.csv').catch(() => null),
+        fetch('/data/nhl_2026_skaters_20.csv').catch(() => null),
         fetch('/data/nhl_2026_goalies_season.csv').catch(() => null),
+        fetch('/data/nhl_2026_goalies_10.csv').catch(() => null),
+        fetch('/data/nhl_2026_goalies_20.csv').catch(() => null),
         fetch('/data/nhl_2026_lines_season.csv').catch(() => null),
         fetch('/data/nhl_2026_gbg_sog_form.csv').catch(() => null),
         fetch('/data/nhl_2026_gbg_goalies.csv').catch(() => null)
       ]);
       if (skRes?.ok) parseNhl2026SkatersSeason(await skRes.text());
+      if (sk10Res?.ok) parseNhl2026SkatersRolling(await sk10Res.text(), 10);
+      if (sk20Res?.ok) parseNhl2026SkatersRolling(await sk20Res.text(), 20);
       if (glRes?.ok) parseNhl2026GoaliesSeason(await glRes.text());
+      if (gl10Res?.ok) parseNhl2026GoaliesRolling(await gl10Res.text(), 10);
+      if (gl20Res?.ok) parseNhl2026GoaliesRolling(await gl20Res.text(), 20);
       if (lnRes?.ok) parseNhl2026LinesSeason(await lnRes.text());
       if (gbgRes?.ok) parseNhl2026GbgSogForm(await gbgRes.text());
       if (glGbgRes?.ok) parseNhl2026GbgGoalies(await glGbgRes.text());

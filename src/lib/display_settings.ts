@@ -4,6 +4,7 @@ export interface DisplayConfig {
   mode: DisplayMode;
   /** Amount in dollars representing 1 unit (default 1, e.g. 10 means 1u = $10) */
   unitValue: number;
+  unitStake?: number;
 }
 
 export const DEFAULT_DISPLAY_CONFIG: DisplayConfig = {

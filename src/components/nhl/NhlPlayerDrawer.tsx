@@ -146,7 +146,7 @@ export const NhlPlayerDrawer: React.FC<Props> = ({ projection, market, line, eva
         <div className="p-3 bg-[#0f1520] rounded-xl border border-cyan-800/60 space-y-2">
           <div className="flex items-center justify-between">
             <span className="text-[11px] text-cyan-300 uppercase font-bold tracking-wider">
-              Active Context Prior Adjustments (Goalie, Defense, Usage, Quality)
+              Active Context Prior Adjustments (Defense, Goalie, Line xG, Form, Usage)
             </span>
             <span className="text-[10px] text-cyan-400 font-bold">
               Net Impact: {((mp.contextFactor ?? 1.0) - 1.0) >= 0 ? '+' : ''}{Math.round(((mp.contextFactor ?? 1.0) - 1.0) * 100)}%
@@ -163,7 +163,7 @@ export const NhlPlayerDrawer: React.FC<Props> = ({ projection, market, line, eva
             ))}
           </div>
           <div className="text-[10px] text-[#556277]">
-            Integrates goalie quality, opponent team defense, PP1/PP2 usage, and shot danger quality into expectations while preserving MoneyPuck skater season baseline.
+            Integrates MoneyPuck Dec 1 2026 team defense (L10/L20/season), goalie tiers, line chemistry xG%, and rolling form into expectations while preserving skater shrinkage baseline.
           </div>
         </div>
       )}

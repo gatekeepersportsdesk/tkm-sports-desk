@@ -18,7 +18,9 @@ import {
   getNhl2026GoalieForTeam,
   getNhl2026PpForPlayer,
   getNhl2026EsForPlayer,
-  getNhl2026ShotQualityForPlayer
+  getNhl2026ShotQualityForPlayer,
+  getNhl2026PlayerLineCombo,
+  getNhl2026SkaterPrior
 } from './nhl_2026_priors';
 
 export interface NhlGoalieRate {
@@ -366,6 +368,40 @@ export function getNhlContextAdjustments(
     if (sq.highDangerShotsPer60 >= 4.0 || sq.ixgPerShot >= 0.135) {
       factor *= 1.04;
       adjustments.push({ label: 'High danger +4%', impactPct: 4 });
+    }
+  }
+
+  // 6. Line Chemistry & Dominance (from lines.csv)
+  const lineCombo = getNhl2026PlayerLineCombo(skaterName, skaterTeam);
+  if (lineCombo && lineCombo.situation === '5on5' && lineCombo.gamesPlayed >= 4) {
+    if (lineCombo.xGoalsPct >= 0.58) {
+      factor *= 1.04;
+      adjustments.push({
+        label: `Line xG ${Math.round(lineCombo.xGoalsPct * 100)}% +4%`,
+        impactPct: 4
+      });
+    } else if (lineCombo.xGoalsPct <= 0.42) {
+      factor *= 0.96;
+      adjustments.push({
+        label: `Line xG ${Math.round(lineCombo.xGoalsPct * 100)}% −4%`,
+        impactPct: -4
+      });
+    }
+  }
+
+  // 7. Recent Form (rolling 10-game form from skaters_10.csv)
+  const priorSkater = getNhl2026SkaterPrior(undefined, skaterName);
+  if (priorSkater && priorSkater.l10Gp && priorSkater.l10Gp >= 5 && priorSkater.gp >= 10) {
+    const l10Rate = priorSkater.l10Shots != null ? priorSkater.l10Shots / priorSkater.l10Gp : 0;
+    const seasonRate = priorSkater.gp > 0 ? priorSkater.shotsOnGoal / priorSkater.gp : 0;
+    if (seasonRate > 0) {
+      if (l10Rate >= 1.25 * seasonRate) {
+        factor *= 1.04;
+        adjustments.push({ label: 'Recent form: Hot L10 +4%', impactPct: 4 });
+      } else if (l10Rate <= 0.75 * seasonRate) {
+        factor *= 0.96;
+        adjustments.push({ label: 'Recent form: Cold L10 −4%', impactPct: -4 });
+      }
     }
   }
 

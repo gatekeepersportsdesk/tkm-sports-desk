@@ -2,14 +2,24 @@ import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   Copy, Check, Flame, ShieldCheck, AlertCircle, ArrowUpDown, Plus, Trophy, Crown,
   SlidersHorizontal, RotateCcw, Eye, X, CheckCircle2, XCircle, Clock, HelpCircle, RefreshCw,
-  Download, FileSpreadsheet
+  Download, FileSpreadsheet, Lock, Unlock
 } from 'lucide-react';
 import { getEdgeColorClass, PlayerCardForm, isFormFightingLean } from '../../lib/player_card_form';
 import { fmtAmerican } from '../../lib/odds';
 import { CardRow } from '../../lib/card_core';
 import { getTodayIsoDate } from '../../lib/dates';
 import { getOddsImportMeta, PickOfTheDay } from '../../lib/pick_of_the_day';
-import { CopyBucket, formatCopiedPlaysBlock } from '../../lib/copy_plays';
+import { CopyBucket, formatCopiedPlaysBlock, formatCopiedSnapshotBlock } from '../../lib/copy_plays';
+import {
+  saveUserPickerSnapshot,
+  calculateContractPricing,
+  rankFocusedEdgePlays,
+  formatLockTimeWithZone,
+  type SavedPickerSnapshot,
+  type SavedPickerLeg
+} from '../../lib/picker_contracts';
+import { getCanonicalGameId } from '../../lib/parlay_core';
+import { PotdParlayCard } from './PotdParlayCard';
 import {
   freezePickerSnapshot,
   gradePickerWithCardRows,
@@ -29,12 +39,18 @@ import {
   isMatchingPotd,
   normalizeMarketKey,
   getSeededGameByGameRollups,
-  countPendingPickerPlays
+  countPendingPickerPlays,
+  formatLockTime,
+  unlockPickerSnapshot,
+  restoreOriginalPickerSnapshot,
+  DailyPickerSnapshot
 } from '../../lib/picker_grading';
 
 export interface PlayItem {
   id: string | number;
   player: string;
+  playerId?: string | number;
+  gameId?: string;
   team: string;
   opp: string;
   market: string;
@@ -49,6 +65,17 @@ export interface PlayItem {
   hasMarket?: boolean;
   hasOdds?: boolean;
   modelMu?: number | null;
+  mu?: number | null;
+  r?: number | null;
+  dispersion?: number | null;
+  inputsSource?: string;
+  inputs?: string;
+  availability?: string;
+  sportsbook?: string;
+  quoteTime?: string;
+  bucket?: string;
+  isEdge?: boolean;
+  isSafe?: boolean;
   unit?: string;
   form?: PlayerCardForm;
   formWarning?: boolean;
@@ -68,6 +95,7 @@ interface Props {
   onSelectPlay?: (play: PlayItem) => void;
   onAddToTicket?: (play: PlayItem) => void;
   onTriggerGrade?: () => Promise<void> | void;
+  onLogBet?: (draft: any) => void;
 }
 
 const SAFE_THRESHOLDS = [
@@ -88,7 +116,8 @@ export const TodaysPlaysSection: React.FC<Props> = ({
   cardRows = [],
   onSelectPlay,
   onAddToTicket,
-  onTriggerGrade
+  onTriggerGrade,
+  onLogBet
 }) => {
   const sport = (sportKey || sportLabel.toLowerCase().slice(0, 3)).toLowerCase();
   const todayStr = date || getTodayIsoDate();
@@ -98,6 +127,9 @@ export const TodaysPlaysSection: React.FC<Props> = ({
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [ticketAdded, setTicketAdded] = useState<string | number | null>(null);
   const [activeGroup, setActiveGroup] = useState<'all' | 'edge' | 'safe' | 'avoid'>('all');
+  const [edgeView, setEdgeView] = useState<'full' | 'focused'>('full');
+  const [clipboardFailedSnap, setClipboardFailedSnap] = useState<SavedPickerSnapshot | null>(null);
+  const [lastSavedSnapshot, setLastSavedSnapshot] = useState<SavedPickerSnapshot | null>(null);
   const [marketFilter, setMarketFilter] = useState<string>('all');
   const [scope, setScope] = useState<'today' | '7d' | 'all'>('7d');
 
@@ -105,7 +137,27 @@ export const TodaysPlaysSection: React.FC<Props> = ({
   const [resetNonce, setResetNonce] = useState(0);
   const [clearNotice, setClearNotice] = useState(false);
   const [lastSweep, setLastSweep] = useState<LastSweepMeta | null>(() => getLastSweepMeta());
+  const [isUnlocked, setIsUnlocked] = useState(false);
+  const [pickerSnapshot, setPickerSnapshot] = useState<DailyPickerSnapshot | null>(() => getDailyPickerSnapshot(sport, todayStr));
   const liveStillPending = useMemo(() => countPendingPickerPlays(undefined, getTodayIsoDate()), [resetNonce, lastSweep]);
+
+  // Sync snapshot state when sport, todayStr or resetNonce changes
+  useEffect(() => {
+    setIsUnlocked(false);
+    setPickerSnapshot(getDailyPickerSnapshot(sport, todayStr));
+  }, [sport, todayStr, resetNonce]);
+
+  useEffect(() => {
+    const onLockChanged = (e: Event) => {
+      const detail = (e as CustomEvent).detail;
+      if (detail && detail.sport === sport && detail.date === todayStr) {
+        setIsUnlocked(!detail.isLocked);
+        setPickerSnapshot(getDailyPickerSnapshot(sport, todayStr));
+      }
+    };
+    window.addEventListener('gatekeep_picker_lock_changed', onLockChanged);
+    return () => window.removeEventListener('gatekeep_picker_lock_changed', onLockChanged);
+  }, [sport, todayStr]);
 
   // Performance Inspection Modal state
   const [isInspectionOpen, setIsInspectionOpen] = useState(false);
@@ -143,49 +195,54 @@ export const TodaysPlaysSection: React.FC<Props> = ({
 
   const probOf = (p: PlayItem): number => p.pLean ?? p.prob ?? 0.5;
 
-  const pendingImportForceRef = useRef(false);
-
   const handleClearTodayPicker = () => {
     clearDailyPickerSnapshot(sport, todayStr);
-    pendingImportForceRef.current = true;
+    setIsUnlocked(false);
+    setPickerSnapshot(null);
     setResetNonce(n => n + 1);
     setClearNotice(true);
     setTimeout(() => setClearNotice(false), 3500);
   };
 
-  // Auto-freeze official snapshot on odds import or when plays are available (persists POTD crown)
+  // Auto-freeze official snapshot on first view or when plays are available
   useEffect(() => {
     if (plays.length > 0) {
-      const importMeta = getOddsImportMeta(sport, todayStr);
       const existing = getDailyPickerSnapshot(sport, todayStr);
-      const isNewerImport = importMeta && (!existing || existing.timestamp < importMeta.at);
-      const force = !!isNewerImport || pendingImportForceRef.current;
-      pendingImportForceRef.current = false;
-      const existingPotd = existing?.plays.find(p => p.isPotd);
-      const prevPotdKey = existingPotd
-        ? `${existingPotd.player}|${existingPotd.market}|${existingPotd.side}|${existingPotd.line}`
-        : '';
-      const nextSnap = freezePickerSnapshot(sport, todayStr, plays, safeThreshold, force, pickOfTheDay, { enforceForm: true });
-      const nextPotd = nextSnap?.plays.find(p => p.isPotd);
-      const nextPotdKey = nextPotd
-        ? `${nextPotd.player}|${nextPotd.market}|${nextPotd.side}|${nextPotd.line}`
-        : '';
-      if (
-        nextSnap &&
-        (!existing || existing.potdVersion !== nextSnap.potdVersion || prevPotdKey !== nextPotdKey || force)
-      ) {
-        setResetNonce(n => n + 1);
+      if (!existing || existing.plays.length === 0) {
+        const nextSnap = freezePickerSnapshot(sport, todayStr, plays, safeThreshold, false, pickOfTheDay, { enforceForm: true });
+        if (nextSnap) {
+          setPickerSnapshot(nextSnap);
+        }
+      } else {
+        setPickerSnapshot(existing);
       }
     }
   }, [sport, todayStr, plays, safeThreshold, resetNonce, pickOfTheDay]);
+
+  const handleUnlockAndRefresh = () => {
+    const unlocked = unlockPickerSnapshot(sport, todayStr);
+    setIsUnlocked(true);
+    if (unlocked) setPickerSnapshot(unlocked);
+  };
+
+  const handleRestoreLockedSnapshot = () => {
+    const restored = restoreOriginalPickerSnapshot(sport, todayStr);
+    setIsUnlocked(false);
+    if (restored) setPickerSnapshot(restored);
+  };
+
+  const handleLockRefreshedCard = () => {
+    const newSnap = freezePickerSnapshot(sport, todayStr, plays, safeThreshold, true, pickOfTheDay, { enforceForm: true });
+    setIsUnlocked(false);
+    if (newSnap) setPickerSnapshot(newSnap);
+    setResetNonce(n => n + 1);
+  };
 
   // Listen for odds imports or grading sweep events
   useEffect(() => {
     const onOddsImported = (e: Event) => {
       const detail = (e as CustomEvent).detail;
       if (detail && detail.sport === sport && detail.date === todayStr) {
-        // Mark pending overwrite for the batched React commit when `plays` already reflects new odds
-        pendingImportForceRef.current = true;
         setResetNonce(n => n + 1);
       }
     };
@@ -208,9 +265,16 @@ export const TodaysPlaysSection: React.FC<Props> = ({
     }
   }, [sport, cardRows, resetNonce]);
 
+  const sourcePlaysForMarkets = useMemo(() => {
+    if (!isUnlocked && pickerSnapshot && pickerSnapshot.plays.length > 0) {
+      return pickerSnapshot.plays;
+    }
+    return plays;
+  }, [isUnlocked, pickerSnapshot, plays]);
+
   const availableMarkets = useMemo(() => {
     const map = new Map<string, { key: string; label: string; count: number }>();
-    for (const p of plays) {
+    for (const p of sourcePlaysForMarkets) {
       const key = normalizeMarketKey(p.market);
       const label = p.marketLabel || (key === 'shots' ? 'Shots' : key === 'points' ? 'Points' : key.toUpperCase());
       const cur = map.get(key);
@@ -218,7 +282,7 @@ export const TodaysPlaysSection: React.FC<Props> = ({
       else map.set(key, { key, label, count: 1 });
     }
     return Array.from(map.values());
-  }, [plays]);
+  }, [sourcePlaysForMarkets]);
 
   const marketFilteredPlays = useMemo(() => {
     if (marketFilter === 'all') return plays;
@@ -226,12 +290,82 @@ export const TodaysPlaysSection: React.FC<Props> = ({
   }, [plays, marketFilter]);
 
   // Partition plays using STRICTLY MUTUALLY EXCLUSIVE rules with Form + Model + μ hard gates:
-  // 1. Form gate: L5 >= 70% OR L10 >= 70% (L5 < 60% always rejected; logs required; no soft/wrong-side μ)
-  // 2. EDGE: valid odds + edge > 0 + model probability >= 60% + passes form gate
-  // 3. else SAFE: valid odds + model probability >= safeThreshold + passes form gate (Edge plays NEVER double-list)
-  // 4. else AVOID: no odds or fails form / model / μ gates
-  type DecoratedPlay = PlayItem & { _bothStrong?: boolean; _gateReason?: string | null };
+  // In locked mode, uses the exact frozen plays from the official snapshot so data refreshes never alter EDGE.
+  type DecoratedPlay = PlayItem & {
+    _bothStrong?: boolean;
+    _gateReason?: string | null;
+    result?: 'HIT' | 'MISS' | 'PUSH' | 'VOID' | null;
+    actual?: number | null;
+  };
   const groups = useMemo(() => {
+    // 1. LOCKED SNAPSHOT MODE (Default): Display official frozen card plays
+    if (!isUnlocked && pickerSnapshot && pickerSnapshot.plays.length > 0) {
+      const edgePlays: DecoratedPlay[] = [];
+      const safePlays: DecoratedPlay[] = [];
+      const avoidPlays: DecoratedPlay[] = [];
+
+      for (const p of pickerSnapshot.plays) {
+        if (marketFilter !== 'all' && normalizeMarketKey(p.market) !== marketFilter) continue;
+        const prob = p.prob ?? 0.5;
+        const bothStrong = Boolean(
+          p.bothStrong ?? (p.formL5Pct != null && p.formL5Pct >= 70 && p.formL10Pct != null && p.formL10Pct >= 70)
+        );
+        const dec: DecoratedPlay = {
+          id: p.id,
+          player: p.player,
+          team: p.team,
+          opp: p.opp,
+          market: p.market,
+          marketLabel: p.marketLabel,
+          side: p.side,
+          line: p.line,
+          odds: p.odds,
+          prob,
+          pLean: prob,
+          edge: p.edge,
+          ev: p.ev ?? null,
+          hasMarket: true,
+          hasOdds: p.odds != null,
+          modelMu: p.modelMu ?? null,
+          unit: p.unit ?? '',
+          form: p.form ?? (p.formL5Games ? {
+            l5: { games: p.formL5Games, hits: Math.round(((p.formL5Pct ?? 0) / 100) * p.formL5Games), hitRatePct: p.formL5Pct ?? 0, avgStat: p.formL5Avg ?? 0 },
+            l10: { games: p.formL10Games ?? 0, hits: Math.round(((p.formL10Pct ?? 0) / 100) * (p.formL10Games ?? 0)), hitRatePct: p.formL10Pct ?? 0, avgStat: p.formL10Avg ?? 0 },
+            hasForm: true,
+            whyThisLean: '',
+            oppTier: 'neutral' as const,
+            oppBadge: ''
+          } : undefined),
+          formWarning: false,
+          isPotd: Boolean(p.isPotd),
+          _bothStrong: bothStrong,
+          _gateReason: p.gateReason ?? null,
+          result: p.result,
+          actual: p.actual
+        };
+
+        if (p.isEdge) edgePlays.push(dec);
+        else if (p.isSafe) safePlays.push(dec);
+        else avoidPlays.push(dec);
+      }
+
+      edgePlays.sort((a, b) => {
+        const edgeDiff = b.edge - a.edge;
+        if (Math.abs(edgeDiff) > 0.5) return edgeDiff;
+        if (Boolean(b._bothStrong) !== Boolean(a._bothStrong)) return b._bothStrong ? 1 : -1;
+        return (b.prob ?? 0.5) - (a.prob ?? 0.5);
+      });
+      safePlays.sort((a, b) => {
+        const probDiff = (b.prob ?? 0.5) - (a.prob ?? 0.5);
+        if (Math.abs(probDiff) > 0.005) return probDiff;
+        if (Boolean(b._bothStrong) !== Boolean(a._bothStrong)) return b._bothStrong ? 1 : -1;
+        return b.edge - a.edge;
+      });
+
+      return { edgePlays, safePlays, avoidPlays, isFromSnapshot: true };
+    }
+
+    // 2. LIVE / REFRESHED MODE: Classify live marketFilteredPlays
     const edgePlays: DecoratedPlay[] = [];
     const safePlays: DecoratedPlay[] = [];
     const avoidPlays: DecoratedPlay[] = [];
@@ -275,56 +409,189 @@ export const TodaysPlaysSection: React.FC<Props> = ({
       return b.edge - a.edge;
     });
 
-    return { edgePlays, safePlays, avoidPlays };
-  }, [marketFilteredPlays, safeThreshold]);
+    return { edgePlays, safePlays, avoidPlays, isFromSnapshot: false };
+  }, [isUnlocked, pickerSnapshot, marketFilter, marketFilteredPlays, safeThreshold]);
+
+  // Focused EDGE (Paper Trial): top <= 10 plays ranked by EV ($p·d - 1$) descending, model % tie-break, stable ID tie-break
+  const focusedEdgePlays = useMemo(() => {
+    return rankFocusedEdgePlays(groups.edgePlays, {
+      maxJuice: 175,
+      cap: 10,
+      sport
+    });
+  }, [groups.edgePlays, sport]);
 
   // Picker performance stats for the selected scope & market filter
   const perf = useMemo(() => {
     return getPickerPerformance(sport, scope, todayStr, marketFilter);
   }, [sport, scope, todayStr, marketFilter, cardRows, plays, resetNonce]);
 
-  // Handle clipboard copy for Edge Plays or Safe Plays (full picker context + L5/L10 form)
-  const handleCopyBucket = async (bucket: CopyBucket) => {
-    const sourcePlays = bucket === 'edge' ? groups.edgePlays : groups.safePlays;
-    const { text, toast, count } = formatCopiedPlaysBlock({
-      sportLabel,
-      bucket,
-      plays: sourcePlays,
-      date: todayStr,
-      safeThreshold,
-      marketFilter,
-      preserveOrder: true
+  // Handle clipboard copy for Edge Plays or Safe Plays (saves immutable contract snapshot first)
+  const handleCopyBucket = async (bucket: CopyBucket, explicitView?: 'full' | 'focused') => {
+    const viewToUse = bucket === 'edge' ? (explicitView ?? edgeView) : 'full';
+    const targetPlays = bucket === 'edge'
+      ? (viewToUse === 'focused' ? focusedEdgePlays : groups.edgePlays)
+      : groups.safePlays;
+
+    // Convert target plays into immutable contract legs
+    const legs: SavedPickerLeg[] = targetPlays.map((p, idx) => {
+      const prob = probOf(p);
+      const pricing = calculateContractPricing(prob, p.odds);
+      const inputs = ((p as any).inputsSource || (p as any).inputs || 'UNKNOWN') as 'REAL' | 'ESTIMATED' | 'UNKNOWN';
+      const availability = String((p as any).availability || (p as any).avail || 'UNKNOWN');
+      const bucketTag = p.isEdge ? 'EDGE' : (p.isSafe ? 'SAFE' : ((p as any).bucket || (bucket === 'edge' ? 'EDGE' : 'SAFE')));
+      const gameId = getCanonicalGameId(p.team, p.opp, (p as any).gameId, todayStr);
+      return {
+        position: idx + 1,
+        legId: String(p.id || `${p.player}_${p.market}_${p.line}_${p.side}`),
+        id: p.id,
+        playerId: (p as any).playerId ?? undefined,
+        gameId,
+        player: p.player,
+        team: p.team,
+        opp: p.opp,
+        market: p.market,
+        marketLabel: p.marketLabel,
+        side: (p.side.toUpperCase() === 'OVER' ? 'OVER' : 'UNDER') as 'OVER' | 'UNDER',
+        line: p.line,
+        sport,
+        sportsbook: (p as any).sportsbook || (p as any).book || undefined,
+        odds: p.odds,
+        modelProb: prob,
+        breakEvenProb: pricing.breakEvenProb,
+        edgeBreakEven: pricing.edgeBreakEven,
+        edge: p.edge,
+        ev: pricing.ev,
+        decimalPrice: pricing.decimalPrice,
+        decimalOdds: pricing.decimalPrice,
+        inputs,
+        availability,
+        bucket: bucketTag,
+        formL5Pct: p.form?.l5?.hitRatePct,
+        formL10Pct: p.form?.l10?.hitRatePct,
+        formL5Avg: p.form?.l5?.avgStat,
+        formL10Avg: p.form?.l10?.avgStat,
+        formL5Games: p.form?.l5?.games,
+        formL10Games: p.form?.l10?.games,
+        modelMu: p.modelMu ?? (p as any).mu ?? null,
+        r: (p as any).r ?? (p as any).dispersion ?? null,
+        dispersion: (p as any).dispersion ?? (p as any).r ?? null,
+        quoteTime: (p as any).quoteTime ?? (p as any).quotedAt ?? undefined,
+        bothStrong: Boolean((p as any)._bothStrong),
+        gateReason: (p as any)._gateReason ?? null,
+        isPotd: Boolean(p.isPotd),
+        result: (p as any).result ?? null,
+        actual: (p as any).actual ?? null,
+        unitProfit: (p as any).result === 'HIT' ? (pricing.decimalPrice ? pricing.decimalPrice - 1 : 0.909) : (p as any).result === 'MISS' ? -1.0 : 0.0
+      };
     });
 
-    const writeWithFallback = async (): Promise<void> => {
-      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-        try {
+    let savedSnap: SavedPickerSnapshot;
+    try {
+      savedSnap = saveUserPickerSnapshot({
+        snapshotId: '',
+        sport,
+        sourceSlateId: `slate_${sport}_${todayStr}`,
+        slateDate: todayStr,
+        capturedAtUtc: new Date().toISOString(),
+        capturedAtMs: Date.now(),
+        lockTimezone: 'UTC',
+        lockTimeFormatted: formatLockTimeWithZone(Date.now()),
+        bucket,
+        marketFilter,
+        view: viewToUse,
+        activeFilters: {
+          maxJuice: 175,
+          safeThreshold,
+          enforceForm: true
+        },
+        rankingVersion: 'v2',
+        modelProvenance: {
+          modelVersion: 'v1.4',
+          dataVersion: 'official'
+        },
+        isUserSelection: true,
+        legs
+      });
+      setLastSavedSnapshot(savedSnap);
+    } catch (err: any) {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      setCopyToast({ message: 'Error: Failed to persist card snapshot. Card was not locked.', isEmpty: true });
+      copyTimerRef.current = setTimeout(() => setCopyToast(null), 3500);
+      return;
+    }
+
+    const { text, toast, count } = formatCopiedSnapshotBlock(savedSnap);
+
+    const writeWithFallback = async (): Promise<boolean> => {
+      try {
+        if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
           await navigator.clipboard.writeText(text);
-          return;
-        } catch {
-          // Fall through to execCommand fallback
+          return true;
         }
+      } catch {
+        // Fallback below
       }
-      const textarea = document.createElement('textarea');
-      textarea.value = text;
-      textarea.setAttribute('readonly', '');
-      textarea.style.position = 'fixed';
-      textarea.style.opacity = '0';
-      document.body.appendChild(textarea);
-      textarea.select();
-      document.execCommand('copy');
-      document.body.removeChild(textarea);
+      try {
+        const textarea = document.createElement('textarea');
+        textarea.value = text;
+        textarea.setAttribute('readonly', '');
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        const success = document.execCommand('copy');
+        document.body.removeChild(textarea);
+        return success;
+      } catch {
+        return false;
+      }
     };
 
-    await writeWithFallback();
+    const copiedOk = await writeWithFallback();
 
     if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-    setCopiedBucket(bucket);
-    setCopyToast({ message: toast, isEmpty: count === 0 });
-    copyTimerRef.current = setTimeout(() => {
-      setCopiedBucket(null);
-      setCopyToast(null);
-    }, 2800);
+    if (!copiedOk) {
+      setClipboardFailedSnap(savedSnap);
+      setCopyToast({
+        message: `Snapshot locked (${savedSnap.lockTimeFormatted || savedSnap.snapshotId.slice(-6)}), but clipboard access was denied.`,
+        isEmpty: true
+      });
+      copyTimerRef.current = setTimeout(() => setCopyToast(null), 4000);
+    } else {
+      setClipboardFailedSnap(null);
+      setCopiedBucket(bucket);
+      setCopyToast({
+        message: toast || `Copied ${count} plays`,
+        isEmpty: count === 0
+      });
+      copyTimerRef.current = setTimeout(() => {
+        setCopiedBucket(null);
+        setCopyToast(null);
+      }, 2800);
+    }
+  };
+
+  const handleCopySnapshotAgain = async (snap: SavedPickerSnapshot) => {
+    const { text } = formatCopiedSnapshotBlock(snap);
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        setClipboardFailedSnap(null);
+        setCopyToast({ message: `Copied snapshot (${snap.lockTimeFormatted}) to clipboard!`, isEmpty: false });
+        return;
+      }
+    } catch {
+      // fallback
+    }
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    document.body.appendChild(textarea);
+    textarea.select();
+    document.execCommand('copy');
+    document.body.removeChild(textarea);
+    setClipboardFailedSnap(null);
+    setCopyToast({ message: `Copied snapshot (${snap.lockTimeFormatted}) to clipboard!`, isEmpty: false });
   };
 
   const handleTicketAdd = (p: PlayItem) => {
@@ -335,11 +602,13 @@ export const TodaysPlaysSection: React.FC<Props> = ({
   };
 
   const displayedList = useMemo(() => {
-    if (activeGroup === 'edge') return groups.edgePlays;
+    if (activeGroup === 'edge') {
+      return edgeView === 'focused' ? focusedEdgePlays : groups.edgePlays;
+    }
     if (activeGroup === 'safe') return groups.safePlays;
     if (activeGroup === 'avoid') return groups.avoidPlays;
     return [...groups.edgePlays, ...groups.safePlays, ...groups.avoidPlays];
-  }, [activeGroup, groups]);
+  }, [activeGroup, edgeView, focusedEdgePlays, groups]);
 
   const handleExportFull = (sportTarget: string = sportKey || sport || 'all') => {
     const csv = exportPickerFullDatasetCsv(sportTarget, scope, todayStr);
@@ -430,6 +699,64 @@ export const TodaysPlaysSection: React.FC<Props> = ({
         </div>
       )}
 
+      {/* Official EDGE Locked Indicator Banner */}
+      {!isUnlocked && pickerSnapshot && pickerSnapshot.plays.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-xl bg-[#0b1420] border border-cyan-500/50 text-xs shadow-sm">
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-bold text-xs bg-cyan-950 text-cyan-300 border border-cyan-500/70 font-mono tracking-wide shadow-inner">
+              <Lock className="w-3.5 h-3.5 text-cyan-400" />
+              EDGE locked at {lastSavedSnapshot?.lockTimeFormatted || pickerSnapshot.lockedAtFormatted || '08:34'}
+            </span>
+            <span className="text-[#8b97ac] text-[11.5px]">
+              Official card frozen for today ({groups.edgePlays.length} Edge play{groups.edgePlays.length === 1 ? '' : 's'}). Later line refreshes will not alter this list.
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={handleUnlockAndRefresh}
+              className="px-3 py-1.5 rounded-xl bg-[#182232] hover:bg-[#223048] border border-amber-500/50 text-amber-300 hover:text-amber-200 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer shadow-sm"
+              title="Inspect live re-filtered lines from current books. Official snapshot remains preserved for grading."
+            >
+              <Unlock className="w-3.5 h-3.5 text-amber-400" />
+              <span>Unlock / refresh EDGE</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Live / Refreshed EDGE View Banner */}
+      {isUnlocked && (
+        <div className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-xl bg-amber-950/40 border border-amber-500/60 text-xs shadow-sm animate-fadeIn">
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-bold text-xs bg-amber-950 text-amber-300 border border-amber-500/80 font-mono tracking-wide">
+              <Unlock className="w-3.5 h-3.5 text-amber-400" />
+              Viewing Live Refreshed Lines
+            </span>
+            <span className="text-amber-200/90 text-[11.5px]">
+              Official card was locked at {pickerSnapshot?.originalLockedAtFormatted || pickerSnapshot?.lockedAtFormatted || '—'} ({pickerSnapshot?.originalPlays?.filter(p => p.isEdge).length || 0} Edge plays). Original snapshot is permanently preserved for grading.
+            </span>
+          </div>
+          <div className="flex items-center gap-2 flex-wrap">
+            <button
+              onClick={handleRestoreLockedSnapshot}
+              className="px-3 py-1.5 rounded-xl bg-[#182232] hover:bg-[#202d42] border border-cyan-500/50 text-cyan-300 hover:text-cyan-200 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer shadow-sm"
+              title="Return to the official locked snapshot"
+            >
+              <Lock className="w-3.5 h-3.5 text-cyan-400" />
+              <span>Restore Locked Card</span>
+            </button>
+            <button
+              onClick={handleLockRefreshedCard}
+              className="px-3 py-1.5 rounded-xl bg-emerald-950/90 hover:bg-emerald-900 border border-emerald-500/60 text-emerald-300 hover:text-emerald-200 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer shadow-sm"
+              title="Lock current live plays as the active card (original snapshot remains archived for calibration)"
+            >
+              <Check className="w-3.5 h-3.5 text-emerald-400" />
+              <span>Lock New Card</span>
+            </button>
+          </div>
+        </div>
+      )}
+
 
       {/* Multi-Market Filter Pills (when slate has > 1 market) */}
       {availableMarkets.length > 1 && (
@@ -466,6 +793,17 @@ export const TodaysPlaysSection: React.FC<Props> = ({
         <span>Form ≥70% (L5 or L10); L5 &lt;60% excluded.</span>
         <span className="text-[#556277]">Model ≥60% for Edge · Safe ≥{(safeThreshold * 100).toFixed(0)}% · Clear μ required</span>
       </div>
+
+      {/* Official Selectable Parlay of the Day (NHL Desk) */}
+      {sportKey === 'nhl' && (
+        <PotdParlayCard
+          edgePlays={groups.edgePlays as any}
+          safePlays={groups.safePlays as any}
+          sport="nhl"
+          date={date || todayStr}
+          onLogBet={onLogBet}
+        />
+      )}
 
       {/* 4 Exclusive Bucket Selector Tabs */}
       <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 pt-1">
@@ -546,6 +884,39 @@ export const TodaysPlaysSection: React.FC<Props> = ({
         </button>
       </div>
 
+      {/* Focused EDGE Paper Trial Toggle (visible when EDGE tab selected) */}
+      {activeGroup === 'edge' && (
+        <div className="flex items-center justify-between gap-2 bg-[#0b0f14] px-3 py-2 rounded-xl border border-emerald-500/40 text-xs">
+          <div className="flex items-center gap-2">
+            <span className="text-[11px] text-[#8b97ac] uppercase font-bold">EDGE View:</span>
+            <div className="flex items-center gap-1 bg-[#121824] p-0.5 rounded-lg border border-[#222d3e]">
+              <button
+                onClick={() => setEdgeView('full')}
+                className={`px-2.5 py-1 text-[11px] font-mono rounded transition cursor-pointer ${
+                  edgeView === 'full' ? 'bg-emerald-600 text-white font-bold' : 'text-[#8b97ac] hover:text-white'
+                }`}
+              >
+                Full EDGE ({groups.edgePlays.length})
+              </button>
+              <button
+                onClick={() => setEdgeView('focused')}
+                className={`px-2.5 py-1 text-[11px] font-mono rounded transition cursor-pointer flex items-center gap-1 ${
+                  edgeView === 'focused' ? 'bg-emerald-500 text-slate-950 font-bold' : 'text-[#8b97ac] hover:text-white'
+                }`}
+              >
+                <span>Focused EDGE (Trial)</span>
+                <span className="px-1 py-0.2 rounded text-[10px] bg-slate-950/40 text-emerald-300 font-bold">
+                  {focusedEdgePlays.length}
+                </span>
+              </button>
+            </div>
+          </div>
+          <span className="text-[10px] text-[#8b97ac] hidden sm:inline">
+            {edgeView === 'focused' ? 'Predeclared ranking: EV ($p·d - 1$) descending, model %, stable ID, max 1 per game/market.' : 'Full list of all plays clearing EDGE gates.'}
+          </span>
+        </div>
+      )}
+
       {/* Plays List Preview */}
       {displayedList.length === 0 ? (
         <div className="p-4 text-center text-xs text-[#556277] bg-[#0f1520] rounded-xl border border-[#222d3e]">
@@ -557,6 +928,7 @@ export const TodaysPlaysSection: React.FC<Props> = ({
             const edgeColor = getEdgeColorClass(p.edge, p.hasMarket);
             const sideStr = p.side.toUpperCase();
             const prob = probOf(p);
+            const pricing = calculateContractPricing(prob, p.odds);
             const isAdded = ticketAdded === p.id;
             const unit = p.unit || '';
             const l5 = p.form?.l5;
@@ -634,6 +1006,17 @@ export const TodaysPlaysSection: React.FC<Props> = ({
                         ? `${p.edge >= 0 ? '+' : ''}${p.edge.toFixed(1)}pp`
                         : '—'}
                     </span>
+                    {(p as DecoratedPlay).result && (
+                      <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider shrink-0 font-mono ${
+                        (p as DecoratedPlay).result === 'HIT'
+                          ? 'bg-emerald-950 text-emerald-300 border border-emerald-500/60'
+                          : (p as DecoratedPlay).result === 'MISS'
+                          ? 'bg-rose-950 text-rose-300 border border-rose-500/60'
+                          : 'bg-[#182232] text-[#8b97ac] border border-[#222d3e]'
+                      }`}>
+                        {(p as DecoratedPlay).result === 'HIT' ? `WON (${(p as DecoratedPlay).actual ?? '—'})` : (p as DecoratedPlay).result === 'MISS' ? `LOST (${(p as DecoratedPlay).actual ?? '—'})` : (p as DecoratedPlay).result}
+                      </span>
+                    )}
 
                     {/* Add to Ticket Action Button */}
                     {onAddToTicket && p.odds != null && (
@@ -655,6 +1038,42 @@ export const TodaysPlaysSection: React.FC<Props> = ({
                     )}
                   </div>
                 </div>
+
+                {/* Contract Pricing & Book Breakdown */}
+                {p.odds != null && (
+                  <div className="pt-1 border-t border-[#1a2333]/60 flex items-center justify-between gap-2 text-[10px] font-mono text-[#8b97ac] flex-wrap">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-slate-300 font-semibold">
+                        Book: <span className="text-cyan-300 font-mono">{(p as any).sportsbook || (p as any).book || 'Consensus'}</span>
+                      </span>
+                      <span className="text-[#3b4758]">·</span>
+                      <span>
+                        Odds: <span className="text-white font-bold">{fmtAmerican(p.odds)}</span>
+                      </span>
+                      <span className="text-[#3b4758]">·</span>
+                      <span>
+                        BE: <span className="text-slate-300 font-mono">{pricing.breakEvenProb != null ? `${(pricing.breakEvenProb * 100).toFixed(1)}%` : '—'}</span>
+                      </span>
+                      <span className="text-[#3b4758]">·</span>
+                      <span>
+                        Edge (vs BE): <span className={`font-bold ${pricing.edgeBreakEven != null && pricing.edgeBreakEven > 0 ? 'text-emerald-400' : 'text-[#8b97ac]'}`}>
+                          {pricing.edgeBreakEven != null ? `${pricing.edgeBreakEven >= 0 ? '+' : ''}${pricing.edgeBreakEven.toFixed(1)}pp` : '—'}
+                        </span>
+                      </span>
+                      <span className="text-[#3b4758]">·</span>
+                      <span>
+                        EV: <span className={`font-bold ${pricing.ev != null && pricing.ev > 0 ? 'text-emerald-300' : 'text-slate-400'}`}>
+                          {pricing.ev != null ? `${pricing.ev >= 0 ? '+' : ''}${pricing.ev.toFixed(2)}u` : '—'}
+                        </span>
+                      </span>
+                    </div>
+                    {pricing.decimalPrice != null && (
+                      <span className="text-[#556277] text-[9.5px]">
+                        dec: {pricing.decimalPrice.toFixed(2)}
+                      </span>
+                    )}
+                  </div>
+                )}
 
                 {/* Compact Form Line under primary row */}
                 <div className={`pt-1 border-t border-[#1a2333]/80 flex items-center justify-between gap-2 text-[10.5px] font-mono select-none ${

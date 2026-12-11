@@ -455,8 +455,10 @@ export function evaluateNhlMarket(inp: NhlDecisionInput): NhlDecision {
 
   const edgeOver = price.over ? (pOver - price.fairOver) * 100 : null;
   const edgeUnder = price.under ? (pUnder - price.fairUnder) * 100 : null;
-  const evOver = price.over ? pOver * price.over.dec - 1 : null;
-  const evUnder = price.under ? pUnder * price.under.dec - 1 : null;
+  const pLossOver = Math.max(0, 1 - inp.pOver - push);
+  const pLossUnder = Math.max(0, 1 - inp.pUnder - push);
+  const evOver = price.over ? inp.pOver * (price.over.dec - 1) - pLossOver : null;
+  const evUnder = price.under ? inp.pUnder * (price.under.dec - 1) - pLossUnder : null;
 
   const overOk = price.over !== null && edgeOver !== null && edgeOver >= edgeMin && (evOver ?? -1) > 0 &&
     !(price.over.us < 0 && price.over.us < maxChalk);

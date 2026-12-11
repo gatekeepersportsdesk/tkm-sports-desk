@@ -331,6 +331,7 @@ export const NhlDesk: React.FC<NhlDeskProps> = ({
         cardRows={cardRows}
         onAddToTicket={onAddToTicket}
         onTriggerGrade={onTriggerGrade}
+        onLogBet={onLogBet}
       />
 
       {/* Search, Sort and Reset Filter Bar */}

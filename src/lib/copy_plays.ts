@@ -189,3 +189,62 @@ export function formatCopiedPlaysBlock(options: FormatCopiedPlaysOptions): Copie
     toast: `Copied ${ordered.length} ${bucket} ${ordered.length === 1 ? 'play' : 'plays'}`
   };
 }
+
+/**
+ * Generates official clipboard text directly from a saved snapshot record (P0).
+ */
+export function formatCopiedSnapshotBlock(snapshot: any): CopiedPlaysResult {
+  const sportUpper = (snapshot.sport || '').trim().toUpperCase();
+  const bucketHeader = snapshot.bucket === 'edge'
+    ? (snapshot.view === 'focused' ? 'FOCUSED EDGE PLAYS (TRIAL)' : 'EDGE PLAYS')
+    : snapshot.bucket === 'safe' ? 'SAFE PLAYS' : 'TODAYS PLAYS';
+  const timeStr = snapshot.lockTimeFormatted || '00:00';
+  const snapIdStr = `Snapshot ID: ${snapshot.snapshotId}`;
+  const baseFilter = snapshot.view === 'focused'
+    ? 'Focused Paper Trial (Top 10 by EV · Max 1 per player/stat)'
+    : snapshot.bucket === 'edge'
+    ? 'High edge + model≥60% + form≥70% (L5≥60%)'
+    : `Model≥${Math.round(((snapshot.activeFilters?.safeThreshold) ?? 0.58) * 100)}% + form≥70% (L5≥60%), non-Edge`;
+  const filterLine = snapshot.marketFilter && snapshot.marketFilter !== 'all'
+    ? `${baseFilter} | Market: ${snapshot.marketFilter}`
+    : baseFilter;
+
+  const headerLines = [
+    `GATEKEEP — ${sportUpper} ${bucketHeader} | Date: ${snapshot.slateDate} | Locked: ${timeStr}`,
+    `Filters: ${filterLine}`,
+    snapIdStr,
+    SEPARATOR
+  ];
+
+  const bodyLines = (snapshot.legs || []).map((leg: any, idx: number) => {
+    return formatCopiedPlayLine({
+      player: leg.player,
+      team: leg.team,
+      opp: leg.opp,
+      market: leg.market,
+      marketLabel: leg.marketLabel,
+      side: leg.side,
+      line: leg.line,
+      odds: leg.odds,
+      prob: leg.modelProb,
+      pLean: leg.modelProb,
+      edge: leg.edgeBreakEven ?? leg.edge,
+      ev: leg.ev,
+      modelMu: leg.modelMu,
+      unit: leg.unit,
+      form: leg.form
+    }, idx);
+  });
+
+  const countLabel = `${(snapshot.legs || []).length} ${(snapshot.legs || []).length === 1 ? 'play' : 'plays'}`;
+  const footerLines = [
+    SEPARATOR,
+    `Count: ${countLabel}`
+  ];
+
+  return {
+    text: [...headerLines, ...bodyLines, ...footerLines].join('\n'),
+    count: (snapshot.legs || []).length,
+    toast: `Copied ${(snapshot.legs || []).length} ${snapshot.bucket} ${(snapshot.legs || []).length === 1 ? 'play' : 'plays'}`
+  };
+}

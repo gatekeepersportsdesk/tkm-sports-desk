@@ -61,7 +61,8 @@ export function computeProcessScore(
 
   let raw: number;
   if (formBase !== null) {
-    const l5Boost = l5 !== null && l5 >= formBase && l5 >= 0.50 ? 0.03 : 0;
+    // L5 boost only applies when L10 exists and L5 confirms/exceeds L10 (L5 cannot confirm itself when L10 is missing)
+    const l5Boost = l10 !== null && l5 !== null && l5 >= l10 && l5 >= 0.50 ? 0.03 : 0;
     raw = 0.40 * modelComp + 0.35 * edgeComp + 0.25 * formBase + l5Boost;
   } else {
     // Missing form stays proportional on model + edge with minor tie-break discount vs backed rows

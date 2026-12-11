@@ -26,7 +26,9 @@ import {
   reconcileBetsWithCardRows,
   exportBetsToCsv,
   exportBetsToJson,
-  calcBetPnl
+  calcBetPnl,
+  calcBetFinancials,
+  BetFinancials
 } from '../../lib/personal_bets';
 import { CardRow } from '../../lib/card_core';
 import { useDisplaySettings } from './DisplaySettingsContext';
@@ -100,13 +102,17 @@ export const MyBetsTab: React.FC<MyBetsTabProps> = ({
 
   // Running totals across filtered subset (or all bets)
   const summary = useMemo(() => {
-    return summarizePersonalBets(filteredBets);
-  }, [filteredBets]);
+    return summarizePersonalBets(filteredBets, displayCfg.unitValue);
+  }, [filteredBets, displayCfg.unitValue]);
 
   // Overall totals across all logged bets
   const overallSummary = useMemo(() => {
-    return summarizePersonalBets(bets);
-  }, [bets]);
+    return summarizePersonalBets(bets, displayCfg.unitValue);
+  }, [bets, displayCfg.unitValue]);
+
+  // Quick payout settlement modal state
+  const [payoutModalBet, setPayoutModalBet] = useState<PersonalBet | null>(null);
+  const [payoutModalAmount, setPayoutModalAmount] = useState<string>('');
 
   // Auto-grade against slate card rows
   const handleAutoGrade = () => {
@@ -255,78 +261,139 @@ export const MyBetsTab: React.FC<MyBetsTabProps> = ({
       )}
 
       {/* KPI Running Summary Banner */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-        {/* Total Bets */}
-        <div className="bg-[#121824] p-3.5 rounded-2xl border border-[#222d3e] flex flex-col justify-between">
-          <div className="flex items-center justify-between text-[#8b97ac] mb-1">
-            <span className="text-[11px] font-mono uppercase tracking-wider">Total / Pending</span>
-            <Layers className="w-4 h-4 text-cyan-400" />
-          </div>
-          <div className="flex items-baseline gap-2">
-            <span className="text-2xl font-bold font-mono text-white">{summary.totalBets}</span>
-            <span className="text-xs font-mono text-sky-400">({summary.pendingBets} pending)</span>
-          </div>
-          <span className="text-[10px] font-mono text-[#556277] mt-1">
-            {summary.settledBets} settled ({summary.hits}W - {summary.misses}L - {summary.pushes}P)
-          </span>
-        </div>
-
-        {/* Win Rate */}
-        <div className="bg-[#121824] p-3.5 rounded-2xl border border-[#222d3e] flex flex-col justify-between">
-          <div className="flex items-center justify-between text-[#8b97ac] mb-1">
-            <span className="text-[11px] font-mono uppercase tracking-wider">Win Rate</span>
-            <Percent className="w-4 h-4 text-emerald-400" />
-          </div>
-          <div className="flex items-baseline gap-2">
-            <span className="text-2xl font-bold font-mono text-white">
-              {summary.settledBets > 0 ? `${summary.winRate.toFixed(1)}%` : '—'}
+      {displayCfg.mode === 'currency' ? (
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+          {/* 1. Cash Staked */}
+          <div className="bg-[#121824] p-3 rounded-2xl border border-[#222d3e] flex flex-col justify-between">
+            <span className="text-[10px] uppercase tracking-wider text-[#8b97ac]">Cash Staked</span>
+            <span className="text-xl font-bold font-mono text-white mt-1">
+              ${summary.cashStakedTotalDollars.toFixed(2)}
             </span>
-            <span className="text-xs font-mono text-[#8b97ac]">
-              {summary.hits}/{summary.hits + summary.misses}
+            <span className="text-[10px] text-[#556277] mt-0.5">
+              ${(summary.cashStakedTotalDollars - summary.pendingCashStakeDollars).toFixed(2)} settled
             </span>
           </div>
-          <span className="text-[10px] font-mono text-[#556277] mt-1">
-            Standard win rate (pushes/voids excluded)
-          </span>
-        </div>
 
-        {/* Net Units / Currency P&L */}
-        <div className="bg-[#121824] p-3.5 rounded-2xl border border-[#222d3e] flex flex-col justify-between">
-          <div className="flex items-center justify-between text-[#8b97ac] mb-1">
-            <span className="text-[11px] font-mono uppercase tracking-wider">Net Profit / P&amp;L</span>
-            <TrendingUp className={`w-4 h-4 ${summary.netUnits >= 0 ? 'text-emerald-400' : 'text-rose-400'}`} />
+          {/* 2. Pending Cash Stake */}
+          <div className="bg-[#121824] p-3 rounded-2xl border border-[#222d3e] flex flex-col justify-between">
+            <span className="text-[10px] uppercase tracking-wider text-[#8b97ac]">Pending Cash Stake</span>
+            <span className="text-xl font-bold font-mono text-sky-400 mt-1">
+              ${summary.pendingCashStakeDollars.toFixed(2)}
+            </span>
+            <span className="text-[10px] text-[#556277] mt-0.5">
+              {summary.pendingBets} pending wagers
+            </span>
           </div>
-          <div className="flex items-baseline gap-2">
-            <span className={`text-2xl font-bold font-mono ${
-              summary.netUnits > 0 ? 'text-emerald-400' : summary.netUnits < 0 ? 'text-rose-400' : 'text-slate-300'
+
+          {/* 3. Cash Returned */}
+          <div className="bg-[#121824] p-3 rounded-2xl border border-[#222d3e] flex flex-col justify-between">
+            <span className="text-[10px] uppercase tracking-wider text-[#8b97ac]">Cash Returned</span>
+            <span className="text-xl font-bold font-mono text-cyan-300 mt-1">
+              ${summary.cashReturnedSettledDollars.toFixed(2)}
+            </span>
+            <span className="text-[10px] text-[#556277] mt-0.5">
+              Settled tickets return
+            </span>
+          </div>
+
+          {/* 4. Settled Net Cash P&L */}
+          <div className="bg-[#121824] p-3 rounded-2xl border border-[#222d3e] flex flex-col justify-between">
+            <span className="text-[10px] uppercase tracking-wider text-[#8b97ac]">Settled Net Cash P&amp;L</span>
+            <span className={`text-xl font-bold font-mono mt-1 ${
+              summary.settledNetCashPnlDollars > 0 ? 'text-emerald-400' : summary.settledNetCashPnlDollars < 0 ? 'text-rose-400' : 'text-slate-300'
             }`}>
-              {formatProfit(summary.netUnits)}
+              {summary.settledNetCashPnlDollars >= 0 ? '+' : ''}${summary.settledNetCashPnlDollars.toFixed(2)}
+            </span>
+            <span className="text-[10px] text-[#556277] mt-0.5">
+              Net cash profit / loss
             </span>
           </div>
-          <span className="text-[10px] font-mono text-[#556277] mt-1">
-            {displayCfg.mode === 'currency' ? `Converted from ${summary.netUnits >= 0 ? '+' : ''}${summary.netUnits.toFixed(2)}u` : 'Net units earned'}
-          </span>
-        </div>
 
-        {/* Total Risked & ROI */}
-        <div className="bg-[#121824] p-3.5 rounded-2xl border border-[#222d3e] flex flex-col justify-between">
-          <div className="flex items-center justify-between text-[#8b97ac] mb-1">
-            <span className="text-[11px] font-mono uppercase tracking-wider">Staked &amp; ROI</span>
-            <span className="text-[10px] font-mono text-cyan-400">
-              ROI: {summary.settledStaked > 0 ? `${summary.roi >= 0 ? '+' : ''}${summary.roi.toFixed(1)}%` : '—'}
+          {/* 5. Bonus Returns */}
+          <div className="bg-[#121824] p-3 rounded-2xl border border-[#222d3e] flex flex-col justify-between">
+            <span className="text-[10px] uppercase tracking-wider text-[#8b97ac]">Bonus Returns</span>
+            <span className="text-xl font-bold font-mono text-purple-400 mt-1">
+              ${summary.bonusReturnedDollars.toFixed(2)}
+            </span>
+            <span className="text-[10px] text-[#556277] mt-0.5">
+              From promo bets ($0 cash)
             </span>
           </div>
-          <div className="flex items-baseline gap-2">
-            <span className="text-2xl font-bold font-mono text-white">
-              {formatStake(summary.settledStaked)}
-            </span>
-            <span className="text-xs font-mono text-[#8b97ac]">settled</span>
-          </div>
-          <span className="text-[10px] font-mono text-[#556277] mt-1">
-            Total active staked: {formatStake(summary.totalStaked)}
-          </span>
         </div>
-      </div>
+      ) : (
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          {/* Total Bets */}
+          <div className="bg-[#121824] p-3.5 rounded-2xl border border-[#222d3e] flex flex-col justify-between">
+            <div className="flex items-center justify-between text-[#8b97ac] mb-1">
+              <span className="text-[11px] uppercase tracking-wider">Total / Pending</span>
+              <Layers className="w-4 h-4 text-cyan-400" />
+            </div>
+            <div className="flex items-baseline gap-2">
+              <span className="text-2xl font-bold font-mono text-white">{summary.totalBets}</span>
+              <span className="text-xs text-sky-400 font-mono">({summary.pendingBets} pending)</span>
+            </div>
+            <span className="text-[10px] text-[#556277] mt-1 font-mono">
+              {summary.settledBets} settled ({summary.hits}W - {summary.misses}L - {summary.pushes}P)
+            </span>
+          </div>
+
+          {/* Win Rate */}
+          <div className="bg-[#121824] p-3.5 rounded-2xl border border-[#222d3e] flex flex-col justify-between">
+            <div className="flex items-center justify-between text-[#8b97ac] mb-1">
+              <span className="text-[11px] uppercase tracking-wider">Win Rate</span>
+              <Percent className="w-4 h-4 text-emerald-400" />
+            </div>
+            <div className="flex items-baseline gap-2">
+              <span className="text-2xl font-bold font-mono text-white">
+                {summary.settledBets > 0 ? `${summary.winRate.toFixed(1)}%` : '—'}
+              </span>
+              <span className="text-xs text-[#8b97ac] font-mono">
+                {summary.hits}/{summary.hits + summary.misses}
+              </span>
+            </div>
+            <span className="text-[10px] text-[#556277] mt-1 font-mono">
+              Standard win rate (pushes/voids excluded)
+            </span>
+          </div>
+
+          {/* Net Units / Currency P&L */}
+          <div className="bg-[#121824] p-3.5 rounded-2xl border border-[#222d3e] flex flex-col justify-between">
+            <div className="flex items-center justify-between text-[#8b97ac] mb-1">
+              <span className="text-[11px] uppercase tracking-wider">Net Profit / P&amp;L</span>
+              <TrendingUp className={`w-4 h-4 ${summary.netUnits >= 0 ? 'text-emerald-400' : 'text-rose-400'}`} />
+            </div>
+            <div className="flex items-baseline gap-2">
+              <span className={`text-2xl font-bold font-mono ${
+                summary.netUnits > 0 ? 'text-emerald-400' : summary.netUnits < 0 ? 'text-rose-400' : 'text-slate-300'
+              }`}>
+                {summary.netUnits >= 0 ? '+' : ''}{summary.netUnits.toFixed(2)}u
+              </span>
+            </div>
+            <span className="text-[10px] text-[#556277] mt-1 font-mono">
+              Net units earned
+            </span>
+          </div>
+
+          {/* Total Risked & ROI */}
+          <div className="bg-[#121824] p-3.5 rounded-2xl border border-[#222d3e] flex flex-col justify-between">
+            <div className="flex items-center justify-between text-[#8b97ac] mb-1">
+              <span className="text-[11px] uppercase tracking-wider">Staked &amp; ROI</span>
+              <span className="text-[10px] text-cyan-400 font-mono">
+                ROI: {summary.settledStaked > 0 ? `${summary.roi >= 0 ? '+' : ''}${summary.roi.toFixed(1)}%` : '—'}
+              </span>
+            </div>
+            <div className="flex items-baseline gap-2">
+              <span className="text-2xl font-bold font-mono text-white">
+                {formatStake(summary.settledStaked)}
+              </span>
+              <span className="text-xs text-[#8b97ac] font-mono">settled</span>
+            </div>
+            <span className="text-[10px] text-[#556277] mt-1 font-mono">
+              Total active staked: {formatStake(summary.totalStaked)}
+            </span>
+          </div>
+        </div>
+      )}
 
       {/* Filter and Search Bar */}
       <div className="bg-[#121824] p-3.5 rounded-2xl border border-[#222d3e] space-y-3">
@@ -513,6 +580,7 @@ export const MyBetsTab: React.FC<MyBetsTabProps> = ({
               </thead>
               <tbody className="divide-y divide-[#222d3e]/50">
                 {filteredBets.map(bet => {
+                  const fin = calcBetFinancials(bet, displayCfg.unitValue);
                   const pnl = bet.pnl !== undefined ? bet.pnl : calcBetPnl(bet);
 
                   return (
@@ -535,8 +603,29 @@ export const MyBetsTab: React.FC<MyBetsTabProps> = ({
                       {/* Player & Matchup */}
                       <td className="py-3 px-3.5">
                         <div className="flex flex-col">
-                          <span className="text-white font-bold text-sm tracking-tight">{bet.player}</span>
-                          {(bet.team || bet.opp) && (
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-white font-bold text-sm tracking-tight">{bet.player}</span>
+                            {bet.isParlay && (
+                              <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-700">
+                                PARLAY ({bet.legs?.length ?? bet.line} LEGS)
+                              </span>
+                            )}
+                            {bet.stakeType === 'bonus' && (
+                              <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-purple-950 text-purple-300 border border-purple-700">
+                                BONUS
+                              </span>
+                            )}
+                          </div>
+                          {bet.isParlay && bet.legs && (
+                            <div className="text-[10px] text-[#8b97ac] mt-1 space-y-0.5">
+                              {bet.legs.map((leg, lIdx) => (
+                                <div key={lIdx}>
+                                  • {leg.player} ({leg.side} {leg.line} {leg.market})
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                          {!bet.isParlay && (bet.team || bet.opp) && (
                             <span className="text-[10px] text-[#8b97ac]">
                               {bet.team} {bet.opp ? `vs ${bet.opp}` : ''}
                             </span>
@@ -574,9 +663,27 @@ export const MyBetsTab: React.FC<MyBetsTabProps> = ({
 
                       {/* Stake */}
                       <td className="py-3 px-3.5 text-center whitespace-nowrap">
-                        <span className="text-cyan-300 font-bold">
-                          {formatStake(bet.stake)}
-                        </span>
+                        {displayCfg.mode === 'currency' ? (
+                          <div>
+                            {fin.isBonus ? (
+                              <div>
+                                <span className="text-purple-300 font-bold block">$0.00 cash</span>
+                                <span className="text-[9px] text-[#8b97ac]">(${fin.promoDollars.toFixed(2)} promo)</span>
+                              </div>
+                            ) : (
+                              <div>
+                                <span className="text-emerald-400 font-bold block">${fin.stakeDollars.toFixed(2)}</span>
+                                <span className="text-[9px] text-[#556277]">
+                                  {bet.stakeCents !== undefined ? 'recorded cash' : 'converted'}
+                                </span>
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-cyan-300 font-bold">
+                            {formatStake(bet.stake)}
+                          </span>
+                        )}
                       </td>
 
                       {/* Actual */}
@@ -626,25 +733,58 @@ export const MyBetsTab: React.FC<MyBetsTabProps> = ({
                         </div>
                       </td>
 
-                      {/* Net P&L */}
+                      {/* Net P&L / Returns */}
                       <td className="py-3 px-3.5 text-right whitespace-nowrap">
-                        {pnl !== null ? (
-                          <span className={`font-bold text-sm ${
-                            pnl > 0 ? 'text-emerald-400' : pnl < 0 ? 'text-rose-400' : 'text-[#8b97ac]'
-                          }`}>
-                            {formatProfit(pnl)}
-                          </span>
+                        {displayCfg.mode === 'currency' ? (
+                          fin.netPnlDollars !== null ? (
+                            <div>
+                              <span className={`font-bold text-sm block ${
+                                fin.netPnlDollars > 0 ? 'text-emerald-400' : fin.netPnlDollars < 0 ? 'text-rose-400' : 'text-[#8b97ac]'
+                              }`}>
+                                {fin.netPnlDollars >= 0 ? '+' : ''}${fin.netPnlDollars.toFixed(2)}
+                              </span>
+                              {fin.returnedDollars !== null && (
+                                <span className="text-[10px] text-[#8b97ac] block">
+                                  ${fin.returnedDollars.toFixed(2)} returned
+                                </span>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="text-[#556277] text-xs">pending</span>
+                          )
                         ) : (
-                          <span className="text-[#556277] text-xs">pending</span>
+                          pnl !== null ? (
+                            <span className={`font-bold text-sm ${
+                              pnl > 0 ? 'text-emerald-400' : pnl < 0 ? 'text-rose-400' : 'text-[#8b97ac]'
+                            }`}>
+                              {formatProfit(pnl)}
+                            </span>
+                          ) : (
+                            <span className="text-[#556277] text-xs">pending</span>
+                          )
                         )}
                       </td>
 
                       {/* Actions */}
                       <td className="py-3 px-3.5 text-right whitespace-nowrap">
-                        <div className="flex items-center justify-end gap-1">
+                        <div className="flex items-center justify-end gap-1.5">
+                          <button
+                            onClick={() => {
+                              setPayoutModalBet(bet);
+                              setPayoutModalAmount(bet.payoutCents != null ? (bet.payoutCents / 100).toFixed(2) : '');
+                            }}
+                            className={`px-2 py-1 rounded text-[10px] border transition cursor-pointer ${
+                              bet.payoutCents != null
+                                ? 'bg-cyan-950/70 border-cyan-600 text-cyan-300'
+                                : 'bg-[#182232] border-[#222d3e] text-[#8b97ac] hover:text-white'
+                            }`}
+                            title="Enter confirmed sportsbook cash payout"
+                          >
+                            {bet.payoutCents != null ? `$${(bet.payoutCents / 100).toFixed(2)}` : 'Payout'}
+                          </button>
                           <button
                             onClick={() => { setEditingBet(bet); setIsLogModalOpen(true); }}
-                            className="p-1 rounded text-[#8b97ac] hover:text-white hover:bg-[#182232] transition"
+                            className="p-1 rounded text-[#8b97ac] hover:text-white hover:bg-[#182232] transition cursor-pointer"
                             title="Edit this bet"
                           >
                             <Edit2 className="w-3.5 h-3.5" />
@@ -655,7 +795,7 @@ export const MyBetsTab: React.FC<MyBetsTabProps> = ({
                                 onDeleteBet(bet.id);
                               }
                             }}
-                            className="p-1 rounded text-[#8b97ac] hover:text-rose-400 hover:bg-[#182232] transition"
+                            className="p-1 rounded text-[#8b97ac] hover:text-rose-400 hover:bg-[#182232] transition cursor-pointer"
                             title="Delete this bet"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
@@ -684,6 +824,106 @@ export const MyBetsTab: React.FC<MyBetsTabProps> = ({
         onClose={() => setIsImportModalOpen(false)}
         onImport={onImportBets}
       />
+
+      {/* Quick Payout Settlement Modal */}
+      {payoutModalBet && (
+        <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4 animate-fade-in">
+          <div className="bg-[#121824] border border-[#222d3e] rounded-2xl p-5 max-w-md w-full shadow-2xl space-y-4">
+            <div className="flex items-center justify-between pb-3 border-b border-[#222d3e]">
+              <h3 className="text-sm font-bold font-display uppercase tracking-wider text-white">
+                Sportsbook Cash Payout
+              </h3>
+              <button
+                onClick={() => setPayoutModalBet(null)}
+                className="text-[#8b97ac] hover:text-white text-lg font-bold"
+              >
+                &times;
+              </button>
+            </div>
+
+            <div className="bg-[#0b0f14] p-3 rounded-xl border border-[#222d3e] text-xs font-mono space-y-1">
+              <div className="text-white font-bold text-sm">
+                {payoutModalBet.player}
+                {payoutModalBet.isParlay && (
+                  <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800">
+                    PARLAY
+                  </span>
+                )}
+              </div>
+              <div className="text-[#8b97ac]">
+                {payoutModalBet.side} {payoutModalBet.line} {payoutModalBet.market.toUpperCase()} ({payoutModalBet.odds > 0 ? `+${payoutModalBet.odds}` : payoutModalBet.odds})
+              </div>
+              <div className="text-slate-400 text-[11px] pt-1">
+                Stake: {payoutModalBet.stakeType === 'bonus' ? 'Bonus ($0 cash)' : `$${((payoutModalBet.stakeCents ?? (payoutModalBet.stake * displayCfg.unitValue * 100)) / 100).toFixed(2)} cash`}
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <label className="block text-xs font-mono text-cyan-300 font-semibold">
+                Total cash returned, including any returned stake
+              </label>
+              <div className="relative">
+                <span className="absolute left-3 top-2.5 text-[#8b97ac] font-mono text-sm">$</span>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  placeholder="0.00"
+                  value={payoutModalAmount}
+                  onChange={e => setPayoutModalAmount(e.target.value)}
+                  className="w-full bg-[#0b0f14] border border-[#222d3e] focus:border-cyan-400 text-white font-mono text-base pl-7 pr-3 py-2 rounded-xl outline-none"
+                  autoFocus
+                />
+              </div>
+              <p className="text-[11px] text-[#8b97ac] font-mono">
+                Enter $0.00 if the ticket lost. Total return accounts for entire credited balance so stake is never double-counted.
+              </p>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#222d3e]">
+              <button
+                type="button"
+                onClick={() => setPayoutModalBet(null)}
+                className="px-3 py-2 text-xs font-mono text-[#8b97ac] hover:text-white rounded-xl transition cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const raw = payoutModalAmount.trim();
+                  let payoutCents: number | null = null;
+                  let newResult = payoutModalBet.result;
+                  if (raw !== '') {
+                    const val = parseFloat(raw);
+                    if (!isNaN(val) && val >= 0) {
+                      payoutCents = Math.round(val * 100);
+                      if (payoutModalBet.result === 'PENDING') {
+                        newResult = payoutCents > 0 ? 'HIT' : 'MISS';
+                      }
+                    }
+                  } else {
+                    payoutCents = null;
+                  }
+                  const updated: PersonalBet = {
+                    ...payoutModalBet,
+                    payoutCents,
+                    result: newResult,
+                    gradedAt: newResult !== 'PENDING' ? (payoutModalBet.gradedAt ?? Date.now()) : null,
+                    pnl: calcBetPnl({ result: newResult, odds: payoutModalBet.odds, stake: payoutModalBet.stake })
+                  };
+                  onSaveBet(updated);
+                  setPayoutModalBet(null);
+                  setPayoutModalAmount('');
+                }}
+                className="px-4 py-2 bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold font-display uppercase tracking-wider text-xs rounded-xl shadow-sm transition cursor-pointer"
+              >
+                Save Payout
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

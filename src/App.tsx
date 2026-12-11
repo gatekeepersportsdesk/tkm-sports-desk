@@ -1318,8 +1318,8 @@ export default function App() {
     const today = getTodayIsoDate();
     const cardMaps = Object.fromEntries((['nba', 'nhl', 'nfl', 'mlb'] as PSport[]).map(sp => [sp, new Map(cardBySport[sp].map(r => [r.id, r]))])) as Record<PSport, Map<string, CardRow>>;
     const ledgerMaps: Partial<Record<PSport, Map<string, { result: string | null }>>> = { nba: new Map(nbaLedger.map(r => [r.id, r])), nhl: new Map(nhlLedger.map(r => [r.id, r])) };
-    const stateFor = (sp: PSport) => (l: { id: string; src: 'card' | 'ledger'; side: 'OVER' | 'UNDER' }): LegState => {
-      if (l.src === 'card') return cardMaps[sp].get(l.id)?.result ?? null;
+    const stateFor = (sp: PSport) => (l: { id: string; src: 'card' | 'ledger' | 'snapshot'; side: 'OVER' | 'UNDER' }): LegState => {
+      if (l.src === 'card' || l.src === 'snapshot') return cardMaps[sp].get(l.id)?.result ?? null;
       const r = ledgerMaps[sp]?.get(l.id);
       if (!r || r.result === null) return null;
       if (r.result === 'VOID' || r.result === 'PUSH') return r.result;

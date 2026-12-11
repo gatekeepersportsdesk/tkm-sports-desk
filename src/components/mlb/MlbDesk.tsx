@@ -286,6 +286,7 @@ export const MlbDesk: React.FC<MlbDeskProps> = ({
         cardRows={cardRows}
         onAddToTicket={onAddToTicket}
         onTriggerGrade={onTriggerGrade}
+        onLogBet={onLogBet}
       />
 
       {/* Search and Reset Filter Bar */}

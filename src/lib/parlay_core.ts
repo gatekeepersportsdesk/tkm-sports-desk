@@ -21,6 +21,8 @@ import { NbaMarket } from '../types/nba';
 import { BettableConfig, DEFAULT_BETTABLE, bettableIssue, juiceIssue } from './bettable';
 import { PlayerCardForm, computePlayerCardForm } from './player_card_form';
 import { evaluatePlayFormGate, formLockToCardForm } from './form_gates';
+import type { SavedPickerSnapshot, SavedPickerLeg } from './picker_contracts';
+import { normalizeMarketKey, normalizePlayerName } from './picker_grading';
 
 export type PSport = 'nba' | 'nhl' | 'nfl' | 'mlb';
 export type ParlayMode = 'edge' | 'safe' | 'sgp' | 'cross';
@@ -29,7 +31,7 @@ export const MODES: ParlayMode[] = ['edge', 'safe', 'sgp', 'cross'];
 export interface ParlayLeg {
   /** card row id, or priced-ledger row id for edge legs */
   id: string;
-  src: 'card' | 'ledger';
+  src: 'card' | 'ledger' | 'snapshot';
   sport: PSport;
   date: string;
   gameId: string;
@@ -55,6 +57,43 @@ export interface ParlayLeg {
   teamKey: string;
   form?: PlayerCardForm | null;
   caution?: string;
+  snapshotId?: string;
+  legId?: string;
+  sportsbook?: string;
+  quoteTime?: string;
+  unavailableReason?: string;
+}
+
+/**
+ * Returns a canonical identifier for a game between two teams on an optional date,
+ * guaranteeing that VAN vs BUF and BUF vs VAN produce identical game IDs.
+ */
+export function getCanonicalGameId(team?: string, opp?: string, rawGameId?: string, date?: string): string {
+  const t = (team || '').trim().toUpperCase();
+  const o = (opp || '').trim().toUpperCase();
+
+  // If rawGameId encodes a matchup like VAN_BUF, BUF_VAN, VAN@BUF, BUF-VAN, canonicalize it
+  if (rawGameId && rawGameId.trim()) {
+    const cleaned = rawGameId.trim();
+    const match = cleaned.match(/^([A-Za-z]{2,4})[_\-@vV]([A-Za-z]{2,4})(?:_(.+))?$/);
+    if (match) {
+      const tm1 = match[1].toUpperCase();
+      const tm2 = match[2].toUpperCase();
+      const d = match[3] || date;
+      const matchup = [tm1, tm2].sort().join('_');
+      return d ? `${matchup}_${d}` : matchup;
+    }
+    // Explicit game identifier like 'G1' or numeric '2024020123'
+    return cleaned;
+  }
+
+  // If no rawGameId, canonicalize from team and opp
+  if (t && o && t !== o) {
+    const matchup = [t, o].sort().join('_');
+    return date ? `${matchup}_${date}` : matchup;
+  }
+
+  return t ? `${t}_TBD` : (rawGameId || 'UNKNOWN_GAME');
 }
 
 export interface ParlayTicket {
@@ -72,6 +111,8 @@ export interface ParlayTicket {
   createdAt: number;
   /** Monte Carlo standard error of jointP (0 for exact products) */
   se: number;
+  snapshotId?: string;
+  snapshotLabel?: string;
 }
 
 export interface ParlayRules {
@@ -127,9 +168,114 @@ export function legsFromPricedLedger(
   return out;
 }
 
+/** Builds an official frozen parlay leg from a saved user snapshot (P1). */
+export function legFromSnapshot(
+  leg: SavedPickerLeg,
+  snapshotId: string,
+  sport: PSport,
+  date: string,
+  availabilityCheck?: { available: boolean; reason?: string }
+): ParlayLeg {
+  const over = String(leg.side).toUpperCase() === 'OVER';
+  const side: 'OVER' | 'UNDER' = over ? 'OVER' : 'UNDER';
+  const playerId = leg.playerId ?? String(leg.player).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const gameId = getCanonicalGameId(leg.team, leg.opp, leg.gameId, date);
+  const inputs: InputsSource = (leg.inputs || 'UNKNOWN') as InputsSource;
+  const availability: AvailabilityStatus = (leg.availability || 'UNKNOWN') as AvailabilityStatus;
+  const tag: 'EDGE' | 'NONE' = leg.bucket === 'EDGE' ? 'EDGE' : 'NONE';
+  return {
+    id: leg.legId || `${snapshotId}:${leg.id}`,
+    src: 'snapshot',
+    sport,
+    date,
+    gameId,
+    playerId,
+    playerName: leg.player,
+    team: leg.team,
+    opp: leg.opp,
+    market: leg.market,
+    side,
+    line: leg.line,
+    mu: leg.modelMu ?? 0,
+    pm: null,
+    r: leg.r ?? null,
+    pLean: leg.modelProb,
+    tag,
+    inputs,
+    availability,
+    overOdds: leg.bothOdds?.overOdds ?? (over ? leg.odds : null),
+    underOdds: leg.bothOdds?.underOdds ?? (!over ? leg.odds : null),
+    teamKey: `${gameId}|${leg.team}`,
+    form: leg.form,
+    snapshotId,
+    legId: leg.legId,
+    sportsbook: leg.sportsbook,
+    quoteTime: leg.quoteTime,
+    unavailableReason: availabilityCheck?.available === false ? availabilityCheck.reason : undefined
+  };
+}
+
+/**
+ * Verifies whether a frozen snapshot leg remains available on the live board:
+ * If an offer moves, disappears, or its player becomes ineligible, explains why.
+ * Never silently substitutes a player, side, line, book or price.
+ */
+export function verifySnapshotLegAvailability(
+  snapshotLeg: SavedPickerLeg,
+  liveRows: CardRow[],
+  bettableConfig?: BettableConfig
+): { available: boolean; reason?: string; liveRow?: CardRow } {
+  const pName = normalizePlayerName(snapshotLeg.player);
+  const mkt = normalizeMarketKey(snapshotLeg.market);
+  const line = snapshotLeg.line;
+  const side = String(snapshotLeg.side).toUpperCase();
+
+  const matchingRows = liveRows.filter(r => {
+    return normalizePlayerName(r.name) === pName && normalizeMarketKey(r.market) === mkt;
+  });
+
+  if (matchingRows.length === 0) {
+    return { available: false, reason: `Offer removed / not on live board (${snapshotLeg.player} ${snapshotLeg.market})` };
+  }
+
+  // Check player availability
+  const playerStatus = matchingRows[0].avail;
+  if (['OUT', 'IR', 'INACTIVE', 'SCRATCHED', 'NOT_IN_LINEUP', 'UNKNOWN'].includes(playerStatus)) {
+    return {
+      available: false,
+      reason: `Player status is ${playerStatus.toLowerCase().replace(/_/g, ' ')}`,
+      liveRow: matchingRows[0]
+    };
+  }
+
+  // Check exact line
+  const exactLineRow = matchingRows.find(r => r.line === line);
+  if (!exactLineRow) {
+    return {
+      available: false,
+      reason: `Line moved from ${line} to ${matchingRows[0].line} on live board`,
+      liveRow: matchingRows[0]
+    };
+  }
+
+  // Check juice
+  const maxJuice = bettableConfig?.maxJuice ?? 175;
+  const chosenOdds = side === 'OVER' ? (exactLineRow as any).overOdds : (exactLineRow as any).underOdds;
+  if (chosenOdds != null && chosenOdds < 0 && Math.abs(chosenOdds) > maxJuice) {
+    return {
+      available: false,
+      reason: `Price ${chosenOdds} exceeds max juice limit (${maxJuice})`,
+      liveRow: exactLineRow
+    };
+  }
+
+  return { available: true, liveRow: exactLineRow };
+}
+
 /* ------------------------------- eligibility ------------------------------ */
 
 export function legIssue(l: ParlayLeg, mode: ParlayMode, rules: ParlayRules): string | null {
+  if (l.unavailableReason) return l.unavailableReason;
   if (rules.markets && !rules.markets.includes(l.market)) return 'market filtered out';
   if (l.inputs !== 'REAL') return 'estimated inputs: display only';
   if (!knownAvailability(l.availability)) return `availability ${l.availability.toLowerCase().replace(/_/g, ' ')}: display only`;
@@ -247,9 +393,39 @@ export function ticketConflict(legs: ParlayLeg[], mode: ParlayMode): string | nu
     const parts = ['pts', 'reb', 'ast'];
     for (const l of legs) if (l.market === 'pra' && legs.some(o => o.playerId === l.playerId && parts.includes(o.market))) return 'PRA already includes points, rebounds and assists for that player: drop one leg.';
   }
-  const games = new Set(legs.map(l => l.gameId));
-  if (mode === 'sgp' && games.size !== 1) return 'Same-game mode needs every leg from one game.';
-  if (mode === 'cross' && games.size !== legs.length) return 'Cross-game mode needs every leg from a different game.';
+  const sharesGame = (a: ParlayLeg, b: ParlayLeg): boolean => {
+    const gA = getCanonicalGameId(a.team, a.opp, a.gameId, a.date);
+    const gB = getCanonicalGameId(b.team, b.opp, b.gameId, b.date);
+    if (gA === gB) return true;
+    const aTeam = (a.team || '').trim().toUpperCase();
+    const aOpp = (a.opp || '').trim().toUpperCase();
+    const bTeam = (b.team || '').trim().toUpperCase();
+    const bOpp = (b.opp || '').trim().toUpperCase();
+    if (aTeam && aOpp && bTeam && bOpp) {
+      if (aTeam === bOpp && aOpp === bTeam) return true;
+    }
+    return false;
+  };
+
+  if (mode === 'sgp') {
+    for (let i = 0; i < legs.length; i++) {
+      for (let j = i + 1; j < legs.length; j++) {
+        if (!sharesGame(legs[i], legs[j])) {
+          return 'Same-game mode needs every leg from one game.';
+        }
+      }
+    }
+  }
+
+  if (mode === 'cross') {
+    for (let i = 0; i < legs.length; i++) {
+      for (let j = i + 1; j < legs.length; j++) {
+        if (sharesGame(legs[i], legs[j])) {
+          return 'Cross-game mode needs every leg from a different game.';
+        }
+      }
+    }
+  }
   if (mode === 'edge' || mode === 'safe') {
     const perTeam = new Map<string, number>();
     for (const l of legs) perTeam.set(l.teamKey, (perTeam.get(l.teamKey) ?? 0) + 1);
@@ -359,7 +535,13 @@ function combos<T>(items: T[], k: number, cap: number, ok: (c: T[]) => boolean):
  * few dozen are priced properly and ranked by their real joint probability. Suggested tickets share at most L-1 legs.
  * With `disjoint`, no leg is used twice (used for the automatic paper tickets, so their outcomes are not copies of each other).
  */
-export function suggestTickets(pool: ParlayLeg[], mode: ParlayMode, L: number, rules: ParlayRules, opts: { top?: number; disjoint?: boolean; sims?: number } = {}): ParlayTicket[] {
+export function suggestTickets(
+  pool: ParlayLeg[],
+  mode: ParlayMode,
+  L: number,
+  rules: ParlayRules,
+  opts: { top?: number; disjoint?: boolean; sims?: number; snapshotId?: string; snapshotLabel?: string } = {}
+): ParlayTicket[] {
   const top = opts.top ?? 5;
   const legs = pool.filter(l => legIssue(l, mode, rules) === null).sort((a, b) => b.pLean - a.pLean || a.id.localeCompare(b.id));
   if (legs.length < L) return [];
@@ -392,7 +574,13 @@ export function suggestTickets(pool: ParlayLeg[], mode: ParlayMode, L: number, r
   for (const t of priced) {
     const ids = new Set(t.legs.map(l => l.id));
     const clash = picked.some(p => opts.disjoint ? p.legs.some(l => ids.has(l.id)) : p.legs.filter(l => ids.has(l.id)).length >= L);
-    if (!clash) picked.push(t);
+    if (!clash) {
+      if (opts.snapshotId) {
+        t.snapshotId = opts.snapshotId;
+        t.snapshotLabel = opts.snapshotLabel;
+      }
+      picked.push(t);
+    }
     if (picked.length >= top) break;
   }
   return picked;
@@ -400,7 +588,7 @@ export function suggestTickets(pool: ParlayLeg[], mode: ParlayMode, L: number, r
 
 /* ------------------------------ paper tickets ----------------------------- */
 
-export interface PaperLeg { id: string; src: 'card' | 'ledger'; name: string; market: string; side: 'OVER' | 'UNDER'; line: number; pLean: number; gameId: string }
+export interface PaperLeg { id: string; src: 'card' | 'ledger' | 'snapshot'; name: string; market: string; side: 'OVER' | 'UNDER'; line: number; pLean: number; gameId: string }
 export interface PaperTicket {
   id: string; date: string; sport: PSport; mode: ParlayMode; L: number; legs: PaperLeg[];
   /** correlated joint at capture time, the plain product, and whether dependence was modelled */

@@ -3,8 +3,9 @@ import { CardRow } from '../../lib/card_core';
 import { BettableConfig } from '../../lib/bettable';
 import {
   ParlayLeg, ParlayMode, ParlayRules, ParlayTicket, PaperTicket, PSport, DEFAULT_RULES, MODES, legFromCard, legIssue, priceTicket,
-  suggestTickets, summarizePaper, ticketConflict, buildPool
+  suggestTickets, summarizePaper, ticketConflict, buildPool, legFromSnapshot, verifySnapshotLegAvailability
 } from '../../lib/parlay_core';
+import { listUserPickerSnapshots, getUserPickerSnapshot } from '../../lib/picker_contracts';
 
 interface Props {
   sport: PSport;
@@ -42,7 +43,21 @@ const TicketCard: React.FC<{ t: ParlayTicket; action?: React.ReactNode }> = ({ t
   <div className="bg-[#0f1520] rounded-xl border border-[#222d3e] p-3 space-y-1">
     <div className="flex items-start justify-between gap-2">
       <div className="space-y-0.5">
-        {t.legs.map(l => <div key={l.id} className="text-xs font-mono text-white">{l.playerName} <span className="text-[#556277]">{l.team}v{l.opp}</span> · {l.market.toUpperCase()} {l.side} {l.line}<span className="text-[#8b97ac]"> · {pct(l.pLean, 0)}</span>{l.tag === 'EDGE' && <span className="ml-1 text-[9px] text-emerald-300 border border-emerald-700 rounded px-1">EDGE</span>}</div>)}
+        {t.snapshotLabel && (
+          <div className="mb-1">
+            <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-700 font-bold">
+              Official Snapshot: {t.snapshotLabel}
+            </span>
+          </div>
+        )}
+        {t.legs.map(l => (
+          <div key={l.id} className="text-xs font-mono text-white">
+            {l.playerName} <span className="text-[#556277]">{l.team}v{l.opp}</span> · {l.market.toUpperCase()} {l.side} {l.line}
+            <span className="text-[#8b97ac]"> · {pct(l.pLean, 0)}</span>
+            {l.sportsbook && <span className="text-[9px] text-[#8b97ac]"> ({l.sportsbook})</span>}
+            {l.tag === 'EDGE' && <span className="ml-1 text-[9px] text-emerald-300 border border-emerald-700 rounded px-1">EDGE</span>}
+          </div>
+        ))}
       </div>
       {action}
     </div>
@@ -61,16 +76,38 @@ export const ParlayLab: React.FC<Props> = ({ sport, sportLabel, today, cardRows,
   const [book, setBook] = useState('');
   const [sort, setSort] = useState<'p' | 'name'>('p');
   const [showHidden, setShowHidden] = useState(false);
+  const [selectedSnapshotId, setSelectedSnapshotId] = useState<string>('live');
+
+  const userSnapshots = useMemo(() => listUserPickerSnapshots(sport, today), [sport, today]);
+  const activeSnapshot = useMemo(() => {
+    if (selectedSnapshotId === 'live') return null;
+    return userSnapshots.find(s => s.snapshotId === selectedSnapshotId) || getUserPickerSnapshot(selectedSnapshotId);
+  }, [selectedSnapshotId, userSnapshots]);
 
   const pool = useMemo(() => {
+    if (activeSnapshot) {
+      return activeSnapshot.legs.map(leg => {
+        const avail = verifySnapshotLegAvailability(leg, cardRows, rules.bet);
+        return legFromSnapshot(leg, activeSnapshot.snapshotId, sport, today, avail);
+      });
+    }
+
     const card = cardRows.filter(r => r.result === null && r.date === today).map(r => legFromCard(r, sport));
     const combined = buildPool(card, pricedLegs);
     // Hard filter: candidate legs must have posted odds + line by default.
     // No-odds / estimated-only legs cannot enter tickets unless explicitly shown.
     if (showHidden) return combined;
     return combined.filter(l => (l.overOdds != null || l.underOdds != null) && l.inputs === 'REAL');
-  }, [cardRows, pricedLegs, sport, today, showHidden]);
-  const suggestions = useMemo(() => suggestTickets(pool, mode, L, rules, { top: 3 }), [pool, mode, L, rules]);
+  }, [activeSnapshot, cardRows, pricedLegs, sport, today, showHidden, rules.bet]);
+
+  const suggestions = useMemo(() => {
+    return suggestTickets(pool, mode, L, rules, {
+      top: 3,
+      snapshotId: activeSnapshot?.snapshotId,
+      snapshotLabel: activeSnapshot?.lockTimeFormatted ? `Locked ${activeSnapshot.lockTimeFormatted}` : activeSnapshot?.snapshotId
+    });
+  }, [pool, mode, L, rules, activeSnapshot]);
+
   const candidates = useMemo(() => pool.map(l => ({ l, why: legIssue(l, mode, rules) })).sort((a, b) => sort === 'p' ? b.l.pLean - a.l.pLean : a.l.playerName.localeCompare(b.l.playerName)), [pool, mode, rules, sort]);
   const bookN = book.trim() === '' ? null : Number(book.replace('−', '-'));
   const bookOk = bookN !== null && Number.isFinite(bookN) && Math.abs(bookN) >= 100;
@@ -80,7 +117,16 @@ export const ParlayLab: React.FC<Props> = ({ sport, sportLabel, today, cardRows,
   const chip = (on: boolean) => `px-2.5 py-1 rounded-full text-[11px] font-mono cursor-pointer ${on ? 'bg-cyan-500 text-slate-950 font-bold' : 'bg-[#0f1520] text-[#8b97ac] border border-[#222d3e] hover:text-white'}`;
   const toggle = (l: ParlayLeg) => setChosen(c => (c.some(x => x.id === l.id) ? c.filter(x => x.id !== l.id) : c.length >= 6 ? c : [...c, l]));
   const addIssue = (l: ParlayLeg) => { const next = [...chosen, l]; return chosen.some(x => x.id === l.id) ? null : ticketConflict(next, mode); };
-  const copy = () => { if (active) void navigator.clipboard?.writeText(`${sportLabel} ${mode} parlay (${active.legs.length} legs)\n` + active.legs.map(l => `${l.playerName} ${l.market.toUpperCase()} ${l.side} ${l.line} (${pct(l.pLean, 0)})`).join('\n') + `\nModel joint ${pct(active.jointP)} · product ${pct(active.indepP)} · fair ${am(active.fairAmerican)}${active.ev !== null && active.ev !== undefined ? ` · EV ${signed(active.ev)} at ${am(active.bookAmerican ?? null)}` : ''}`); };
+  const copy = () => {
+    if (active) {
+      const snapNote = activeSnapshot ? ` [Official Snapshot: ${activeSnapshot.lockTimeFormatted || activeSnapshot.snapshotId}]` : '';
+      void navigator.clipboard?.writeText(
+        `${sportLabel} ${mode} parlay (${active.legs.length} legs)${snapNote}\n` +
+        active.legs.map(l => `${l.playerName} ${l.market.toUpperCase()} ${l.side} ${l.line} (${pct(l.pLean, 0)})${l.sportsbook ? ` @ ${l.sportsbook}` : ''}`).join('\n') +
+        `\nModel joint ${pct(active.jointP)} · product ${pct(active.indepP)} · fair ${am(active.fairAmerican)}${active.ev !== null && active.ev !== undefined ? ` · EV ${signed(active.ev)} at ${am(active.bookAmerican ?? null)}` : ''}`
+      );
+    }
+  };
 
   return (
     <div className="space-y-4">
@@ -99,6 +145,33 @@ export const ParlayLab: React.FC<Props> = ({ sport, sportLabel, today, cardRows,
             Manual sandbox for experimenting with custom 2–6 leg tickets and correlation calculations. Building or evaluating combinations here does not write to the official daily card or alter picker win rates. Official daily recommendations live on the Desk in Today&apos;s Plays.
           </p>
         </div>
+        {/* Source Pool / Snapshot Selector */}
+        <div className="flex flex-wrap items-center justify-between gap-2 bg-[#0b0f14] px-3 py-2 rounded-xl border border-[#222d3e] text-xs">
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-[11px] text-[#8b97ac] uppercase font-bold">Ticket Source:</span>
+            <select
+              value={selectedSnapshotId}
+              onChange={e => {
+                setSelectedSnapshotId(e.target.value);
+                setChosen([]);
+              }}
+              className="bg-[#182232] text-cyan-300 font-bold border border-[#222d3e] rounded-lg px-2.5 py-1 text-xs outline-none cursor-pointer"
+            >
+              <option value="live">Live Sandbox Board ({cardRows.length} rows)</option>
+              {userSnapshots.map(s => (
+                <option key={s.snapshotId} value={s.snapshotId}>
+                  Official Snapshot: {s.bucket.toUpperCase()}{s.view === 'focused' ? ' Focused' : ''} (Locked {s.lockTimeFormatted} · {s.legs.length} legs)
+                </option>
+              ))}
+            </select>
+          </div>
+          {activeSnapshot && (
+            <span className="text-[10.5px] text-cyan-400 font-mono">
+              Traceable tickets linked to snapshot <code className="text-white font-bold">{activeSnapshot.snapshotId.slice(-8)}</code>
+            </span>
+          )}
+        </div>
+
         <div className="flex flex-wrap items-center gap-2">
           {MODES.map(m => <button key={m} onClick={() => { setMode(m); setChosen([]); }} className={chip(mode === m)}>{m === 'sgp' ? 'Same game' : m === 'cross' ? 'Cross game' : m === 'edge' ? 'Edge' : 'Safe'}</button>)}
           <span className="text-[#556277]">|</span>

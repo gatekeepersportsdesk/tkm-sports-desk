@@ -48,7 +48,8 @@ app.post('/api/ocr-lines', async (req, res) => {
     // Clean base64 header if included
     const cleanedBase64 = imageBase64.replace(/^data:image\/\w+;base64,/, '');
 
-    const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+    const apiKey = process.env.GEMINI_API_KEY;
+    const ai = new GoogleGenAI(apiKey ? { apiKey } : {});
     const prompt = `You are an expert sports betting odds reader and optical character recognition parser.
 Analyze this sportsbook screenshot (from Bet365, Bet99, DraftKings, FanDuel, Bovada, Pinnacle, or similar).
 Extract all player proposition betting lines shown in the image.
@@ -79,7 +80,7 @@ Formatting rules:
 - Return JSON only. No markdown formatting or extra text.`;
 
     const response = await ai.models.generateContent({
-      model: 'gemini-3.8-flash',
+      model: 'gemini-2.5-flash',
       contents: [
         {
           role: 'user',
@@ -773,12 +774,7 @@ const vite = await createViteServer({
     middlewareMode: true,
     hmr: hmrOff ? false : { server: httpServer },
     watch: hmrOff ? null : undefined,
-    allowedHosts: [
-      'gatekeep-sports-desk-multi-sport-props-terminal.ai.studio',
-      '.ai.studio',
-      'localhost',
-      '127.0.0.1'
-    ]
+    allowedHosts: true
   },
   appType: 'spa'
 });

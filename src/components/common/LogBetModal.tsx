@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { X, Check, DollarSign } from 'lucide-react';
+import { X, Check, DollarSign, Layers } from 'lucide-react';
 import { PersonalBet, BetSport, BetSide, BetResult, createPersonalBet } from '../../lib/personal_bets';
 import { useDisplaySettings } from './DisplaySettingsContext';
 
@@ -39,16 +39,26 @@ export const LogBetModal: React.FC<LogBetModalProps> = ({
   initialBet
 }) => {
   const { displayCfg, formatStake } = useDisplaySettings();
+  const isCurrency = displayCfg.mode === 'currency';
 
-  const [sport, setSport] = useState<BetSport>('nba');
+  const [sport, setSport] = useState<BetSport>('nhl');
   const [player, setPlayer] = useState('');
   const [team, setTeam] = useState('');
   const [opp, setOpp] = useState('');
-  const [market, setMarket] = useState('points');
+  const [market, setMarket] = useState('sog');
   const [side, setSide] = useState<BetSide>('OVER');
   const [line, setLine] = useState('0.5');
   const [odds, setOdds] = useState('-110');
-  const [stake, setStake] = useState('1.0');
+
+  // Stake tracking
+  const [stakeType, setStakeType] = useState<'cash' | 'bonus'>('cash');
+  const [cashDollars, setCashDollars] = useState('0.25');
+  const [bonusDollars, setBonusDollars] = useState('2.00');
+  const [unitsStake, setUnitsStake] = useState('1.0');
+
+  // Confirmed sportsbook cash payout
+  const [payoutInput, setPayoutInput] = useState('');
+
   const [date, setDate] = useState(() => new Date().toISOString().split('T')[0]);
   const [result, setResult] = useState<BetResult>('PENDING');
   const [actual, setActual] = useState('');
@@ -58,26 +68,54 @@ export const LogBetModal: React.FC<LogBetModalProps> = ({
   useEffect(() => {
     if (isOpen) {
       if (initialBet) {
-        setSport(initialBet.sport || 'nba');
+        setSport(initialBet.sport || 'nhl');
         setPlayer(initialBet.player || '');
         setTeam(initialBet.team || '');
         setOpp(initialBet.opp || '');
-        setMarket(initialBet.market || (SPORT_MARKETS[initialBet.sport || 'nba'][0]?.id || 'points'));
+        setMarket(initialBet.market || (SPORT_MARKETS[initialBet.sport || 'nhl']?.[0]?.id || 'sog'));
         setSide(initialBet.side || 'OVER');
         setLine(initialBet.line !== undefined ? String(initialBet.line) : '0.5');
         setOdds(initialBet.odds !== undefined ? (initialBet.odds > 0 ? `+${initialBet.odds}` : String(initialBet.odds)) : '-110');
-        setStake(initialBet.stake !== undefined ? String(initialBet.stake) : '1.0');
         setDate(initialBet.date || new Date().toISOString().split('T')[0]);
         setResult(initialBet.result || 'PENDING');
         setActual(initialBet.actual !== undefined && initialBet.actual !== null ? String(initialBet.actual) : '');
         setNotes(initialBet.notes || '');
+
+        const isBonus = initialBet.stakeType === 'bonus';
+        setStakeType(isBonus ? 'bonus' : 'cash');
+
+        if (initialBet.stakeCents !== undefined) {
+          setCashDollars((initialBet.stakeCents / 100).toFixed(2));
+        } else if (initialBet.stake !== undefined) {
+          setCashDollars((initialBet.stake * displayCfg.unitValue).toFixed(2));
+        } else {
+          setCashDollars('0.25');
+        }
+
+        if (initialBet.promoStakeCents !== undefined) {
+          setBonusDollars((initialBet.promoStakeCents / 100).toFixed(2));
+        } else {
+          setBonusDollars('2.00');
+        }
+
+        setUnitsStake(initialBet.stake !== undefined ? String(initialBet.stake) : '1.0');
+
+        if (initialBet.payoutCents !== null && initialBet.payoutCents !== undefined) {
+          setPayoutInput((initialBet.payoutCents / 100).toFixed(2));
+        } else {
+          setPayoutInput('');
+        }
       } else {
         setPlayer('');
         setTeam('');
         setOpp('');
         setLine('0.5');
         setOdds('-110');
-        setStake('1.0');
+        setStakeType('cash');
+        setCashDollars('0.25');
+        setBonusDollars('2.00');
+        setUnitsStake('1.0');
+        setPayoutInput('');
         setDate(new Date().toISOString().split('T')[0]);
         setResult('PENDING');
         setActual('');
@@ -85,12 +123,11 @@ export const LogBetModal: React.FC<LogBetModalProps> = ({
       }
       setError(null);
     }
-  }, [isOpen, initialBet]);
+  }, [isOpen, initialBet, displayCfg.unitValue]);
 
-  // Adjust default market when sport switches if market is not valid for sport
   const handleSportChange = (s: BetSport) => {
     setSport(s);
-    const validMarkets = SPORT_MARKETS[s].map(m => m.id);
+    const validMarkets = SPORT_MARKETS[s]?.map(m => m.id) || ['points'];
     if (!validMarkets.includes(market)) {
       setMarket(validMarkets[0] || 'points');
     }
@@ -103,13 +140,13 @@ export const LogBetModal: React.FC<LogBetModalProps> = ({
     setError(null);
 
     if (!player.trim()) {
-      setError('Player name is required.');
+      setError('Player or ticket title is required.');
       return;
     }
 
     const parsedLine = parseFloat(line);
     if (isNaN(parsedLine) || parsedLine < 0) {
-      setError('Please enter a valid line number (e.g. 24.5).');
+      setError('Please enter a valid line number.');
       return;
     }
 
@@ -120,10 +157,47 @@ export const LogBetModal: React.FC<LogBetModalProps> = ({
       return;
     }
 
-    const parsedStake = parseFloat(stake);
-    if (isNaN(parsedStake) || parsedStake <= 0) {
-      setError('Please enter a stake greater than 0.');
-      return;
+    let stakeUnits = 1.0;
+    let stakeCents: number | undefined = undefined;
+    let promoStakeCents: number | undefined = undefined;
+
+    if (stakeType === 'bonus') {
+      const pVal = parseFloat(bonusDollars);
+      if (isNaN(pVal) || pVal <= 0) {
+        setError('Please enter a valid bonus stake greater than $0.');
+        return;
+      }
+      stakeCents = 0; // $0 cash risked
+      promoStakeCents = Math.round(pVal * 100);
+      stakeUnits = pVal / displayCfg.unitValue;
+    } else {
+      if (isCurrency) {
+        const cVal = parseFloat(cashDollars);
+        if (isNaN(cVal) || cVal <= 0) {
+          setError('Please enter a cash stake greater than $0.00.');
+          return;
+        }
+        stakeCents = Math.round(cVal * 100);
+        stakeUnits = cVal / displayCfg.unitValue;
+      } else {
+        const uVal = parseFloat(unitsStake);
+        if (isNaN(uVal) || uVal <= 0) {
+          setError('Please enter a stake greater than 0 units.');
+          return;
+        }
+        stakeUnits = uVal;
+        stakeCents = Math.round(uVal * displayCfg.unitValue * 100);
+      }
+    }
+
+    let payoutCents: number | null = null;
+    if (payoutInput.trim() !== '') {
+      const pOut = parseFloat(payoutInput.replace(/[^0-9.-]/g, ''));
+      if (isNaN(pOut) || pOut < 0) {
+        setError('Please enter a valid cash return amount (e.g. 0.00 or 30.00).');
+        return;
+      }
+      payoutCents = Math.round(pOut * 100);
     }
 
     const parsedActual = actual.trim() !== '' ? parseFloat(actual) : null;
@@ -139,33 +213,37 @@ export const LogBetModal: React.FC<LogBetModalProps> = ({
       side,
       line: parsedLine,
       odds: parsedOdds,
-      stake: parsedStake,
+      stake: Math.round(stakeUnits * 1000) / 1000,
+      stakeType,
+      stakeCents,
+      promoStakeCents,
+      payoutCents,
       result,
       actual: parsedActual,
       notes: notes.trim(),
-      source: initialBet?.id ? initialBet.source : 'manual'
+      source: initialBet?.id ? initialBet.source : (initialBet?.isParlay ? 'potd_parlay' : 'manual'),
+      isParlay: Boolean(initialBet?.isParlay),
+      legs: initialBet?.legs ? [...initialBet.legs] : undefined
     });
 
     onSave(savedBet);
     onClose();
   };
 
-  const parsedStakeNum = parseFloat(stake) || 1.0;
-
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fade-in">
-      <div className="bg-[#0f1520] border border-[#222d3e] rounded-2xl w-full max-w-lg shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fade-in font-mono">
+      <div className="bg-[#0f1520] border border-[#222d3e] rounded-2xl w-full max-w-lg shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
         {/* Modal Header */}
         <div className="flex items-center justify-between p-4 border-b border-[#222d3e] bg-[#121824]">
           <div className="flex items-center gap-2">
             <span className="w-2.5 h-2.5 rounded-full bg-emerald-400"></span>
-            <h3 className="font-display font-bold text-white text-base uppercase tracking-wider">
-              {initialBet?.id ? 'Edit Personal Bet' : 'Log Personal Bet'}
+            <h3 className="font-bold text-white text-base uppercase tracking-wider">
+              {initialBet?.id ? 'Edit Personal Wager' : initialBet?.isParlay ? 'Log Placed Parlay' : 'Log Personal Wager'}
             </h3>
           </div>
           <button
             onClick={onClose}
-            className="p-1 rounded-lg text-[#8b97ac] hover:text-white hover:bg-[#182232] transition"
+            className="p-1 rounded-lg text-[#8b97ac] hover:text-white hover:bg-[#182232] transition cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
@@ -174,54 +252,112 @@ export const LogBetModal: React.FC<LogBetModalProps> = ({
         {/* Modal Body / Form */}
         <form onSubmit={handleSubmit} className="p-5 overflow-y-auto space-y-4">
           {error && (
-            <div className="p-3 rounded-xl bg-rose-950/80 border border-rose-600/50 text-rose-200 text-xs font-mono">
+            <div className="p-3 rounded-xl bg-rose-950/80 border border-rose-600/50 text-rose-200 text-xs">
               {error}
             </div>
           )}
 
-          {/* Sport Switcher */}
+          {/* Parlay Context Banner (if logging a multi-leg parlay) */}
+          {initialBet?.isParlay && initialBet.legs && (
+            <div className="bg-[#121824] border border-cyan-500/40 rounded-xl p-3 space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-bold text-cyan-300 flex items-center gap-1.5 uppercase">
+                  <Layers className="w-4 h-4 text-cyan-400" />
+                  {initialBet.legs.length}-Leg Parlay Ticket
+                </span>
+                <span className="text-[#8b97ac]">Counted once (1 ticket, 1 stake)</span>
+              </div>
+              <div className="divide-y divide-[#222d3e]/50 text-xs text-[#8b97ac]">
+                {initialBet.legs.map((leg, idx) => (
+                  <div key={idx} className="py-1 flex items-center justify-between">
+                    <span className="text-white font-semibold">
+                      {idx + 1}. {leg.player}
+                    </span>
+                    <span>
+                      {leg.side} {leg.line} {leg.market}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Stake Type Selection: Cash vs Bonus */}
           <div>
-            <label className="text-[11px] font-mono text-[#8b97ac] uppercase tracking-wider block mb-1.5">
-              Sport
+            <label className="text-[11px] text-[#8b97ac] uppercase tracking-wider block mb-1.5 font-bold">
+              Stake Funding Source
             </label>
-            <div className="grid grid-cols-4 gap-1.5 bg-[#0b0f14] p-1 rounded-xl border border-[#222d3e]">
-              {(['nba', 'nhl', 'nfl', 'mlb'] as BetSport[]).map(s => (
-                <button
-                  key={s}
-                  type="button"
-                  onClick={() => handleSportChange(s)}
-                  className={`py-1.5 rounded-lg text-xs font-mono font-bold uppercase transition ${
-                    sport === s
-                      ? s === 'nba' ? 'bg-orange-500 text-slate-950 shadow-sm'
-                        : s === 'nhl' ? 'bg-cyan-400 text-slate-950 shadow-sm'
-                        : s === 'nfl' ? 'bg-sky-500 text-slate-950 shadow-sm'
-                        : 'bg-amber-400 text-amber-950 shadow-sm'
-                      : 'text-[#8b97ac] hover:text-white'
-                  }`}
-                >
-                  {s.toUpperCase()}
-                </button>
-              ))}
+            <div className="grid grid-cols-2 gap-2 bg-[#0b0f14] p-1 rounded-xl border border-[#222d3e]">
+              <button
+                type="button"
+                onClick={() => setStakeType('cash')}
+                className={`py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                  stakeType === 'cash'
+                    ? 'bg-emerald-500 text-slate-950 shadow-sm'
+                    : 'text-[#8b97ac] hover:text-white'
+                }`}
+              >
+                Cash Wager
+              </button>
+              <button
+                type="button"
+                onClick={() => setStakeType('bonus')}
+                className={`py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                  stakeType === 'bonus'
+                    ? 'bg-purple-500 text-slate-950 shadow-sm'
+                    : 'text-[#8b97ac] hover:text-white'
+                }`}
+              >
+                Bonus / Promo Bet ($0 Cash)
+              </button>
             </div>
           </div>
+
+          {/* Sport Switcher (if single bet) */}
+          {!initialBet?.isParlay && (
+            <div>
+              <label className="text-[11px] text-[#8b97ac] uppercase tracking-wider block mb-1">
+                Sport
+              </label>
+              <div className="grid grid-cols-4 gap-1.5 bg-[#0b0f14] p-1 rounded-xl border border-[#222d3e]">
+                {(['nba', 'nhl', 'nfl', 'mlb'] as BetSport[]).map(s => (
+                  <button
+                    key={s}
+                    type="button"
+                    onClick={() => handleSportChange(s)}
+                    className={`py-1.5 rounded-lg text-xs font-bold uppercase transition cursor-pointer ${
+                      sport === s
+                        ? s === 'nba' ? 'bg-orange-500 text-slate-950 shadow-sm'
+                          : s === 'nhl' ? 'bg-cyan-400 text-slate-950 shadow-sm'
+                          : s === 'nfl' ? 'bg-sky-500 text-slate-950 shadow-sm'
+                          : 'bg-amber-400 text-amber-950 shadow-sm'
+                        : 'text-[#8b97ac] hover:text-white'
+                    }`}
+                  >
+                    {s.toUpperCase()}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Player & Matchup */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="text-[11px] font-mono text-[#8b97ac] uppercase tracking-wider block mb-1">
-                Player Name *
+              <label className="text-[11px] text-[#8b97ac] uppercase tracking-wider block mb-1">
+                {initialBet?.isParlay ? 'Ticket Title *' : 'Player Name *'}
               </label>
               <input
                 type="text"
-                placeholder="e.g. LeBron James"
+                placeholder={initialBet?.isParlay ? 'e.g. 2-Leg NHL Parlay' : 'e.g. Connor McDavid'}
                 value={player}
                 onChange={e => setPlayer(e.target.value)}
                 required
-                className="w-full bg-[#0b0f14] border border-[#222d3e] rounded-xl px-3 py-2 text-sm text-white font-mono placeholder:text-[#556277] outline-none focus:border-cyan-400"
+                className="w-full bg-[#0b0f14] border border-[#222d3e] rounded-xl px-3 py-2 text-sm text-white placeholder:text-[#556277] outline-none focus:border-cyan-400"
               />
             </div>
             <div>
-              <label className="text-[11px] font-mono text-[#8b97ac] uppercase tracking-wider block mb-1">
+              <label className="text-[11px] text-[#8b97ac] uppercase tracking-wider block mb-1">
                 Date (YYYY-MM-DD)
               </label>
               <input
@@ -229,88 +365,92 @@ export const LogBetModal: React.FC<LogBetModalProps> = ({
                 value={date}
                 onChange={e => setDate(e.target.value)}
                 required
-                className="w-full bg-[#0b0f14] border border-[#222d3e] rounded-xl px-3 py-2 text-sm text-white font-mono outline-none focus:border-cyan-400"
+                className="w-full bg-[#0b0f14] border border-[#222d3e] rounded-xl px-3 py-2 text-sm text-white outline-none focus:border-cyan-400"
               />
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="text-[11px] font-mono text-[#8b97ac] uppercase tracking-wider block mb-1">
-                Team (Optional)
-              </label>
-              <input
-                type="text"
-                placeholder="e.g. LAL"
-                value={team}
-                onChange={e => setTeam(e.target.value.toUpperCase())}
-                maxLength={4}
-                className="w-full bg-[#0b0f14] border border-[#222d3e] rounded-xl px-3 py-2 text-sm text-white font-mono placeholder:text-[#556277] outline-none focus:border-cyan-400 uppercase"
-              />
-            </div>
-            <div>
-              <label className="text-[11px] font-mono text-[#8b97ac] uppercase tracking-wider block mb-1">
-                Opponent (Optional)
-              </label>
-              <input
-                type="text"
-                placeholder="e.g. GSW"
-                value={opp}
-                onChange={e => setOpp(e.target.value.toUpperCase())}
-                maxLength={4}
-                className="w-full bg-[#0b0f14] border border-[#222d3e] rounded-xl px-3 py-2 text-sm text-white font-mono placeholder:text-[#556277] outline-none focus:border-cyan-400 uppercase"
-              />
-            </div>
-          </div>
-
-          {/* Market & Side */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label className="text-[11px] font-mono text-[#8b97ac] uppercase tracking-wider block mb-1">
-                Market
-              </label>
-              <select
-                value={market}
-                onChange={e => setMarket(e.target.value)}
-                className="w-full bg-[#0b0f14] border border-[#222d3e] rounded-xl px-3 py-2 text-sm text-white font-mono outline-none focus:border-cyan-400 cursor-pointer"
-              >
-                {SPORT_MARKETS[sport].map(m => (
-                  <option key={m.id} value={m.id}>{m.label}</option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label className="text-[11px] font-mono text-[#8b97ac] uppercase tracking-wider block mb-1">
-                Side (Over / Under)
-              </label>
-              <div className="grid grid-cols-2 gap-2 bg-[#0b0f14] p-1 rounded-xl border border-[#222d3e]">
-                <button
-                  type="button"
-                  onClick={() => setSide('OVER')}
-                  className={`py-1.5 rounded-lg text-xs font-mono font-bold transition ${
-                    side === 'OVER' ? 'bg-emerald-500 text-slate-950 shadow-sm' : 'text-[#8b97ac] hover:text-white'
-                  }`}
-                >
-                  OVER
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSide('UNDER')}
-                  className={`py-1.5 rounded-lg text-xs font-mono font-bold transition ${
-                    side === 'UNDER' ? 'bg-orange-500 text-slate-950 shadow-sm' : 'text-[#8b97ac] hover:text-white'
-                  }`}
-                >
-                  UNDER
-                </button>
+          {!initialBet?.isParlay && (
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="text-[11px] text-[#8b97ac] uppercase tracking-wider block mb-1">
+                  Team (Optional)
+                </label>
+                <input
+                  type="text"
+                  placeholder="e.g. EDM"
+                  value={team}
+                  onChange={e => setTeam(e.target.value.toUpperCase())}
+                  maxLength={4}
+                  className="w-full bg-[#0b0f14] border border-[#222d3e] rounded-xl px-3 py-2 text-sm text-white placeholder:text-[#556277] outline-none focus:border-cyan-400 uppercase"
+                />
+              </div>
+              <div>
+                <label className="text-[11px] text-[#8b97ac] uppercase tracking-wider block mb-1">
+                  Opponent (Optional)
+                </label>
+                <input
+                  type="text"
+                  placeholder="e.g. CGY"
+                  value={opp}
+                  onChange={e => setOpp(e.target.value.toUpperCase())}
+                  maxLength={4}
+                  className="w-full bg-[#0b0f14] border border-[#222d3e] rounded-xl px-3 py-2 text-sm text-white placeholder:text-[#556277] outline-none focus:border-cyan-400 uppercase"
+                />
               </div>
             </div>
-          </div>
+          )}
 
-          {/* Line & Odds & Stake */}
-          <div className="grid grid-cols-3 gap-3">
+          {/* Market & Side (if single bet) */}
+          {!initialBet?.isParlay && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="text-[11px] text-[#8b97ac] uppercase tracking-wider block mb-1">
+                  Market
+                </label>
+                <select
+                  value={market}
+                  onChange={e => setMarket(e.target.value)}
+                  className="w-full bg-[#0b0f14] border border-[#222d3e] rounded-xl px-3 py-2 text-sm text-white outline-none focus:border-cyan-400 cursor-pointer"
+                >
+                  {SPORT_MARKETS[sport]?.map(m => (
+                    <option key={m.id} value={m.id}>{m.label}</option>
+                  )) || <option value="sog">Shots on Goal</option>}
+                </select>
+              </div>
+              <div>
+                <label className="text-[11px] text-[#8b97ac] uppercase tracking-wider block mb-1">
+                  Side (Over / Under)
+                </label>
+                <div className="grid grid-cols-2 gap-2 bg-[#0b0f14] p-1 rounded-xl border border-[#222d3e]">
+                  <button
+                    type="button"
+                    onClick={() => setSide('OVER')}
+                    className={`py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                      side === 'OVER' ? 'bg-emerald-500 text-slate-950 shadow-sm' : 'text-[#8b97ac] hover:text-white'
+                    }`}
+                  >
+                    OVER
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSide('UNDER')}
+                    className={`py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                      side === 'UNDER' ? 'bg-orange-500 text-slate-950 shadow-sm' : 'text-[#8b97ac] hover:text-white'
+                    }`}
+                  >
+                    UNDER
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Line & American Odds */}
+          <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="text-[11px] font-mono text-[#8b97ac] uppercase tracking-wider block mb-1">
-                Line
+              <label className="text-[11px] text-[#8b97ac] uppercase tracking-wider block mb-1">
+                {initialBet?.isParlay ? 'Total Legs' : 'Line'}
               </label>
               <input
                 type="number"
@@ -318,54 +458,169 @@ export const LogBetModal: React.FC<LogBetModalProps> = ({
                 min="0"
                 value={line}
                 onChange={e => setLine(e.target.value)}
-                className="w-full bg-[#0b0f14] border border-[#222d3e] rounded-xl px-3 py-2 text-sm text-white font-mono font-bold outline-none focus:border-cyan-400 text-center"
+                className="w-full bg-[#0b0f14] border border-[#222d3e] rounded-xl px-3 py-2 text-sm text-white font-bold outline-none focus:border-cyan-400 text-center"
               />
             </div>
             <div>
-              <label className="text-[11px] font-mono text-[#8b97ac] uppercase tracking-wider block mb-1">
-                American Odds
+              <label className="text-[11px] text-[#8b97ac] uppercase tracking-wider block mb-1">
+                Accepted American Odds
               </label>
               <input
                 type="text"
-                placeholder="-110"
+                placeholder="+100"
                 value={odds}
                 onChange={e => setOdds(e.target.value)}
-                className="w-full bg-[#0b0f14] border border-[#222d3e] rounded-xl px-3 py-2 text-sm text-white font-mono font-bold outline-none focus:border-cyan-400 text-center"
-              />
-            </div>
-            <div>
-              <div className="flex items-center justify-between mb-1">
-                <label className="text-[11px] font-mono text-[#8b97ac] uppercase tracking-wider">
-                  Stake (units)
-                </label>
-                {displayCfg.mode === 'currency' && (
-                  <span className="text-[10px] font-mono text-emerald-400 flex items-center">
-                    <DollarSign className="w-2.5 h-2.5" />
-                    {formatStake(parsedStakeNum)}
-                  </span>
-                )}
-              </div>
-              <input
-                type="number"
-                step="0.1"
-                min="0.1"
-                value={stake}
-                onChange={e => setStake(e.target.value)}
-                className="w-full bg-[#0b0f14] border border-[#222d3e] rounded-xl px-3 py-2 text-sm text-white font-mono font-bold outline-none focus:border-cyan-400 text-center"
+                className="w-full bg-[#0b0f14] border border-[#222d3e] rounded-xl px-3 py-2 text-sm text-white font-bold outline-none focus:border-cyan-400 text-center"
               />
             </div>
           </div>
 
-          {/* Result & Actual Outcome (if settled) */}
+          {/* Stake Input with Quick Choices & Cents Precision */}
+          <div className="bg-[#0b0f14] p-3 rounded-xl border border-[#222d3e] space-y-2">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-bold text-white uppercase text-[11px]">
+                {stakeType === 'bonus'
+                  ? 'Bonus / Promo Stake ($)'
+                  : isCurrency
+                  ? 'Cash Stake ($)'
+                  : 'Stake (Units)'}
+              </span>
+              {stakeType === 'bonus' ? (
+                <span className="text-[10px] text-purple-400 font-bold">
+                  $0.00 User Cash Risked
+                </span>
+              ) : isCurrency ? (
+                <span className="text-[10px] text-emerald-400 font-bold">
+                  $0.01 precision saved
+                </span>
+              ) : (
+                <span className="text-[10px] text-cyan-400 font-bold">
+                  1 unit = ${displayCfg.unitValue.toFixed(2)}
+                </span>
+              )}
+            </div>
+
+            {/* Quick chips */}
+            {stakeType === 'bonus' ? (
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {['1.00', '2.00', '5.00', '10.00'].map(amt => (
+                  <button
+                    key={amt}
+                    type="button"
+                    onClick={() => setBonusDollars(amt)}
+                    className={`px-2.5 py-1 text-xs rounded-lg border font-bold transition cursor-pointer ${
+                      bonusDollars === amt
+                        ? 'bg-purple-600 text-white border-purple-400'
+                        : 'bg-[#182232] text-[#8b97ac] border-[#222d3e] hover:text-white'
+                    }`}
+                  >
+                    ${amt}
+                  </button>
+                ))}
+              </div>
+            ) : isCurrency ? (
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {['0.25', '0.50', '1.00', '5.00', '10.00'].map(amt => (
+                  <button
+                    key={amt}
+                    type="button"
+                    onClick={() => setCashDollars(amt)}
+                    className={`px-2.5 py-1 text-xs rounded-lg border font-bold transition cursor-pointer ${
+                      cashDollars === amt
+                        ? 'bg-emerald-600 text-white border-emerald-400'
+                        : 'bg-[#182232] text-[#8b97ac] border-[#222d3e] hover:text-white'
+                    }`}
+                  >
+                    ${amt}
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {['0.5', '1.0', '2.0', '5.0'].map(u => (
+                  <button
+                    key={u}
+                    type="button"
+                    onClick={() => setUnitsStake(u)}
+                    className={`px-2.5 py-1 text-xs rounded-lg border font-bold transition cursor-pointer ${
+                      unitsStake === u
+                        ? 'bg-cyan-600 text-white border-cyan-400'
+                        : 'bg-[#182232] text-[#8b97ac] border-[#222d3e] hover:text-white'
+                    }`}
+                  >
+                    {u}u
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {/* Custom input */}
+            <div className="relative">
+              {isCurrency || stakeType === 'bonus' ? (
+                <>
+                  <span className="absolute left-3 top-2 text-[#556277] text-sm">$</span>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    value={stakeType === 'bonus' ? bonusDollars : cashDollars}
+                    onChange={e => {
+                      if (stakeType === 'bonus') setBonusDollars(e.target.value);
+                      else setCashDollars(e.target.value);
+                    }}
+                    className="w-full bg-[#182232] border border-[#222d3e] rounded-xl pl-7 pr-3 py-1.5 text-sm text-white font-bold outline-none focus:border-cyan-400"
+                  />
+                </>
+              ) : (
+                <input
+                  type="number"
+                  step="0.1"
+                  min="0.1"
+                  value={unitsStake}
+                  onChange={e => setUnitsStake(e.target.value)}
+                  className="w-full bg-[#182232] border border-[#222d3e] rounded-xl px-3 py-1.5 text-sm text-white font-bold outline-none focus:border-cyan-400"
+                />
+              )}
+            </div>
+            {stakeType === 'bonus' && (
+              <p className="text-[10px] text-purple-300/80">
+                A promotional bonus ticket risks $0 of your cash. Tracked separately in My Bets.
+              </p>
+            )}
+          </div>
+
+          {/* Confirmed Sportsbook Payout */}
+          <div>
+            <label className="text-[11px] text-[#8b97ac] uppercase tracking-wider block mb-1 font-bold">
+              Total cash returned, including any returned stake
+            </label>
+            <div className="relative">
+              <span className="absolute left-3 top-2 text-[#556277] text-sm">$</span>
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                placeholder="Optional confirmed cash credited by sportsbook (supports $0)"
+                value={payoutInput}
+                onChange={e => setPayoutInput(e.target.value)}
+                className="w-full bg-[#0b0f14] border border-[#222d3e] rounded-xl pl-7 pr-3 py-2 text-sm text-white placeholder:text-[#556277] outline-none focus:border-cyan-400"
+              />
+            </div>
+            <p className="text-[10px] text-[#556277] mt-1">
+              Enter total cash credited to your balance (e.g. $0.50 on a winning 25¢ single, or $30.00 on a winning parlay). Prevents double-counting stakes.
+            </p>
+          </div>
+
+          {/* Result & Actual Outcome */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1 border-t border-[#222d3e]/70">
             <div>
-              <label className="text-[11px] font-mono text-[#8b97ac] uppercase tracking-wider block mb-1">
+              <label className="text-[11px] text-[#8b97ac] uppercase tracking-wider block mb-1">
                 Status / Result
               </label>
               <select
                 value={result}
                 onChange={e => setResult(e.target.value as BetResult)}
-                className="w-full bg-[#0b0f14] border border-[#222d3e] rounded-xl px-3 py-2 text-sm text-white font-mono outline-none focus:border-cyan-400 cursor-pointer"
+                className="w-full bg-[#0b0f14] border border-[#222d3e] rounded-xl px-3 py-2 text-sm text-white outline-none focus:border-cyan-400 cursor-pointer"
               >
                 <option value="PENDING">PENDING (Awaiting game)</option>
                 <option value="HIT">HIT (Won)</option>
@@ -375,8 +630,8 @@ export const LogBetModal: React.FC<LogBetModalProps> = ({
               </select>
             </div>
             <div>
-              <label className="text-[11px] font-mono text-[#8b97ac] uppercase tracking-wider block mb-1">
-                Actual Stat (Optional)
+              <label className="text-[11px] text-[#8b97ac] uppercase tracking-wider block mb-1">
+                Actual Stat Outcome
               </label>
               <input
                 type="number"
@@ -384,22 +639,22 @@ export const LogBetModal: React.FC<LogBetModalProps> = ({
                 placeholder="Official result"
                 value={actual}
                 onChange={e => setActual(e.target.value)}
-                className="w-full bg-[#0b0f14] border border-[#222d3e] rounded-xl px-3 py-2 text-sm text-white font-mono outline-none focus:border-cyan-400"
+                className="w-full bg-[#0b0f14] border border-[#222d3e] rounded-xl px-3 py-2 text-sm text-white outline-none focus:border-cyan-400"
               />
             </div>
           </div>
 
           {/* Notes */}
           <div>
-            <label className="text-[11px] font-mono text-[#8b97ac] uppercase tracking-wider block mb-1">
+            <label className="text-[11px] text-[#8b97ac] uppercase tracking-wider block mb-1">
               Notes (Optional)
             </label>
             <input
               type="text"
-              placeholder="e.g. Boosted to +130 on FanDuel, player minutes trending up"
+              placeholder="e.g. Placed on Bet99, boosted odds"
               value={notes}
               onChange={e => setNotes(e.target.value)}
-              className="w-full bg-[#0b0f14] border border-[#222d3e] rounded-xl px-3 py-2 text-sm text-white font-mono placeholder:text-[#556277] outline-none focus:border-cyan-400"
+              className="w-full bg-[#0b0f14] border border-[#222d3e] rounded-xl px-3 py-2 text-sm text-white placeholder:text-[#556277] outline-none focus:border-cyan-400"
             />
           </div>
 
@@ -408,16 +663,16 @@ export const LogBetModal: React.FC<LogBetModalProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="px-4 py-2 rounded-xl text-xs font-mono font-semibold text-[#8b97ac] hover:text-white hover:bg-[#182232] transition"
+              className="px-4 py-2 rounded-xl text-xs font-semibold text-[#8b97ac] hover:text-white hover:bg-[#182232] transition cursor-pointer"
             >
               Cancel
             </button>
             <button
               type="submit"
-              className="px-5 py-2 rounded-xl text-xs font-mono font-bold bg-emerald-500 hover:bg-emerald-400 text-slate-950 flex items-center gap-1.5 shadow-md transition"
+              className="px-5 py-2 rounded-xl text-xs font-bold bg-emerald-500 hover:bg-emerald-400 text-slate-950 flex items-center gap-1.5 shadow-md transition cursor-pointer"
             >
               <Check className="w-4 h-4 stroke-[2.5]" />
-              {initialBet?.id ? 'Update Bet' : 'Save Bet'}
+              {initialBet?.id ? 'Update Wager' : 'Save Wager'}
             </button>
           </div>
         </form>

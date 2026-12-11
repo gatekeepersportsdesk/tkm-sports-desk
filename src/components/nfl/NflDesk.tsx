@@ -412,6 +412,7 @@ export const NflDesk: React.FC<NflDeskProps> = ({
         cardRows={cardRows}
         onAddToTicket={onAddToTicket}
         onTriggerGrade={onTriggerGrade}
+        onLogBet={onLogBet}
       />
 
       {/* Search and Reset Filter Bar */}

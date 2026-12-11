@@ -22,6 +22,46 @@ import { isSyntheticWeekCodeMatchup, normalizeNflTeam } from './nflverse';
 import { normalizeNhlTeam, isNhlGameFinalState, isNhlGameVoidedState } from './nhl_data';
 import { PlayerCardForm } from './player_card_form';
 import { evaluatePlayFormGate } from './form_gates';
+import {
+  type SavedPickerSnapshot,
+  type SavedPickerLeg,
+  type SavedSnapshotFilterSettings,
+  type OfficialPlayerOutcome,
+  rankFocusedEdgePlays,
+  calculateContractPricing,
+  auditGradeConflict,
+  gradeContractLeg,
+  saveUserPickerSnapshot,
+  getUserPickerSnapshot,
+  listUserPickerSnapshots,
+  deleteUserPickerSnapshot,
+  formatLockTimeWithZone,
+  resolveUserTimezone,
+  migrateLegacyDailySnapshot,
+  generateSnapshotId
+} from './picker_contracts';
+
+export type {
+  SavedPickerSnapshot,
+  SavedPickerLeg,
+  SavedSnapshotFilterSettings,
+  OfficialPlayerOutcome
+};
+
+export {
+  rankFocusedEdgePlays,
+  calculateContractPricing,
+  auditGradeConflict,
+  gradeContractLeg,
+  saveUserPickerSnapshot,
+  getUserPickerSnapshot,
+  listUserPickerSnapshots,
+  deleteUserPickerSnapshot,
+  formatLockTimeWithZone,
+  resolveUserTimezone,
+  migrateLegacyDailySnapshot,
+  generateSnapshotId
+};
 
 export interface GradedPickerPlay {
   id: string | number;
@@ -51,6 +91,12 @@ export interface GradedPickerPlay {
   formL5Avg?: number | null;
   formL10Avg?: number | null;
   gateReason?: string | null;
+  unit?: string;
+  ev?: number | null;
+  form?: PlayerCardForm;
+  formWarning?: boolean;
+  processScore?: number | null;
+  bothStrong?: boolean;
 }
 
 export const POTD_SNAPSHOT_VERSION = 'potd_v3_both70';
@@ -63,6 +109,16 @@ export interface DailyPickerSnapshot {
   seeded?: boolean;
   potdVersion?: string;
   plays: GradedPickerPlay[];
+  /** When the snapshot was locked (ms timestamp) */
+  lockedAt?: number;
+  /** Formatted HH:MM lock time (e.g. "08:34") */
+  lockedAtFormatted?: string;
+  /** Whether this snapshot is currently locked (default true) */
+  isLocked?: boolean;
+  /** Immutable original snapshot plays permanently retained for grading */
+  originalPlays?: GradedPickerPlay[];
+  originalLockedAt?: number;
+  originalLockedAtFormatted?: string;
 }
 
 export interface BucketStats {
@@ -359,6 +415,49 @@ export function clearDailyPickerSnapshot(sport: string, date: string): void {
 }
 
 /**
+ * Formats a timestamp into clean local 24-hour HH:MM (e.g. 08:34).
+ */
+export function formatLockTime(timestamp: number): string {
+  const d = new Date(timestamp);
+  const hours = String(d.getHours()).padStart(2, '0');
+  const minutes = String(d.getMinutes()).padStart(2, '0');
+  return `${hours}:${minutes}`;
+}
+
+/**
+ * Persists a snapshot to storage, automatically synchronizing graded results between active plays and originalPlays.
+ */
+export function saveDailyPickerSnapshot(snap: DailyPickerSnapshot): void {
+  if (snap.originalPlays && snap.originalPlays !== snap.plays) {
+    for (const p of snap.plays) {
+      if (p.result !== null) {
+        const match = snap.originalPlays.find(
+          op => op.id === p.id || (normalizePlayerName(op.player) === normalizePlayerName(p.player) && normalizeMarketKey(op.market) === normalizeMarketKey(p.market) && op.side.toUpperCase() === p.side.toUpperCase() && op.line === p.line)
+        );
+        if (match) {
+          match.result = p.result;
+          match.actual = p.actual;
+        }
+      }
+    }
+    for (const op of snap.originalPlays) {
+      if (op.result !== null) {
+        const match = snap.plays.find(
+          p => p.id === op.id || (normalizePlayerName(p.player) === normalizePlayerName(op.player) && normalizeMarketKey(p.market) === normalizeMarketKey(op.market) && p.side.toUpperCase() === op.side.toUpperCase() && p.line === op.line)
+        );
+        if (match && match.result === null) {
+          match.result = op.result;
+          match.actual = op.actual;
+        }
+      }
+    }
+  }
+  try {
+    setItem(`${PICKER_PREFIX}${snap.sport}_${snap.date}`, JSON.stringify(snap));
+  } catch { /* storage quota ignore */ }
+}
+
+/**
  * Loads a frozen snapshot for a specific date and sport (enforces exclusive buckets on read).
  */
 export function getDailyPickerSnapshot(sport: string, date: string): DailyPickerSnapshot | null {
@@ -370,8 +469,16 @@ export function getDailyPickerSnapshot(sport: string, date: string): DailyPicker
         return null;
       }
       if (parsed && Array.isArray(parsed.plays)) {
+        const lockFormatted = parsed.lockedAtFormatted || (parsed.lockedAt ? formatLockTime(parsed.lockedAt) : (parsed.timestamp ? formatLockTime(parsed.timestamp) : undefined));
+        const originalPlays = parsed.originalPlays && Array.isArray(parsed.originalPlays) ? parsed.originalPlays : parsed.plays;
         return {
           ...parsed,
+          isLocked: parsed.isLocked !== false,
+          lockedAt: parsed.lockedAt || parsed.timestamp,
+          lockedAtFormatted: lockFormatted,
+          originalPlays,
+          originalLockedAt: parsed.originalLockedAt || parsed.lockedAt || parsed.timestamp,
+          originalLockedAtFormatted: parsed.originalLockedAtFormatted || lockFormatted,
           plays: parsed.plays.map(rawP => {
             const p = ensureExclusivePlay(rawP);
             if (sport !== 'nfl') return p;
@@ -394,6 +501,7 @@ export function getDailyPickerSnapshot(sport: string, date: string): DailyPicker
 
 /**
  * Freezes membership in today's exclusive picker buckets and persists POTD crown (`isPotd`).
+ * Once locked, later data refreshes or line fluctuations will NOT add or remove plays from the locked EDGE card.
  */
 export function freezePickerSnapshot(
   sport: string,
@@ -412,10 +520,11 @@ export function freezePickerSnapshot(
   const needsPotdUpgrade = Boolean(
     existing && !existing.seeded && isLiveTodayOrFuture && existing.potdVersion !== POTD_SNAPSHOT_VERSION
   );
-  const effectiveForceOverwrite = forceOverwrite || (needsPotdUpgrade && isAllPending && plays.length > 0);
 
-  if (existing && existing.plays.length > 0 && !effectiveForceOverwrite) {
-    // For live today/future unseeded snapshots, sync `isPotd` if rule upgraded or pending POTD changed (including clearing invalid crown when potd is null)
+  // If already snapshotted and locked: DO NOT overwrite or re-filter plays automatically.
+  // Locked cards are protected from later data refreshes.
+  if (existing && existing.plays.length > 0 && !forceOverwrite) {
+    // For live today/future unseeded snapshots, sync `isPotd` if rule upgraded or pending POTD changed
     if (!existing.seeded && isLiveTodayOrFuture && (needsPotdUpgrade || isAllPending) && potd !== undefined) {
       let stamped = false;
       let changed = needsPotdUpgrade;
@@ -431,7 +540,7 @@ export function freezePickerSnapshot(
           potdVersion: POTD_SNAPSHOT_VERSION,
           plays: updatedPlays
         };
-        setItem(`${PICKER_PREFIX}${sport}_${date}`, JSON.stringify(updatedSnap));
+        saveDailyPickerSnapshot(updatedSnap);
         return updatedSnap;
       }
     } else if (potd && !existing.plays.some(x => x.isPotd)) {
@@ -446,21 +555,21 @@ export function freezePickerSnapshot(
       });
       if (stamped) {
         const updatedSnap: DailyPickerSnapshot = { ...existing, plays: updatedPlays };
-        setItem(`${PICKER_PREFIX}${sport}_${date}`, JSON.stringify(updatedSnap));
+        saveDailyPickerSnapshot(updatedSnap);
         return updatedSnap;
       }
     }
     return existing;
   }
 
-  if (plays.length === 0) return null;
+  if (plays.length === 0) return existing;
 
   const hasAnyForm = options?.enforceForm ?? plays.some(x => x.form !== undefined);
   let potdStamped = false;
   const gradedPlays: GradedPickerPlay[] = plays.map(p => {
     const prob = p.pLean ?? p.prob ?? 0.5;
     const hasOdds = (p.hasMarket !== false) && (p.hasOdds !== false) && p.odds != null;
-    const { isEdge, isSafe, isAvoid, gateReason } = classifyPickerBucketWithReason(
+    const { isEdge, isSafe, isAvoid, gateReason, bothStrong } = classifyPickerBucketWithReason(
       prob,
       p.edge,
       hasOdds,
@@ -506,6 +615,10 @@ export function freezePickerSnapshot(
       isAvoid,
       isPotd: potd !== undefined ? matchedPotd : (matchedPotd || prev?.isPotd || false),
       modelMu: p.modelMu ?? prev?.modelMu,
+      unit: p.unit,
+      ev: p.ev,
+      form: p.form,
+      bothStrong,
       result: prev?.result ?? null,
       actual: prev?.actual ?? null,
       ...(l5Games !== undefined ? { formL5Games: l5Games } : {}),
@@ -518,17 +631,31 @@ export function freezePickerSnapshot(
     };
   });
 
+  const now = Date.now();
+  const lockTime = formatLockTime(now);
+  const originalPlays = existing?.originalPlays && existing.originalPlays.length > 0
+    ? existing.originalPlays
+    : gradedPlays;
+  const originalLockedAt = existing?.originalLockedAt || existing?.lockedAt || now;
+  const originalLockedAtFormatted = existing?.originalLockedAtFormatted || existing?.lockedAtFormatted || lockTime;
+
   const snapshot: DailyPickerSnapshot = {
     sport,
     date,
-    timestamp: Date.now(),
+    timestamp: now,
+    lockedAt: now,
+    lockedAtFormatted: lockTime,
+    isLocked: true,
     safeThreshold,
     potdVersion: POTD_SNAPSHOT_VERSION,
-    plays: gradedPlays
+    plays: gradedPlays,
+    originalPlays,
+    originalLockedAt,
+    originalLockedAtFormatted
   };
 
   try {
-    setItem(`${PICKER_PREFIX}${sport}_${date}`, JSON.stringify(snapshot));
+    saveDailyPickerSnapshot(snapshot);
     const dates = getStoredDates(sport);
     if (!dates.includes(date)) {
       dates.push(date);
@@ -537,6 +664,53 @@ export function freezePickerSnapshot(
   } catch { /* storage quota ignore */ }
 
   return snapshot;
+}
+
+/**
+ * Unlocks the picker snapshot for a given sport & date so the user can inspect live re-filtered lines.
+ * Retains `originalPlays` permanently for grading and calibration.
+ */
+export function unlockPickerSnapshot(sport: string, date: string): DailyPickerSnapshot | null {
+  const snap = getDailyPickerSnapshot(sport, date);
+  if (!snap) return null;
+  const orig = snap.originalPlays && snap.originalPlays.length > 0 ? snap.originalPlays : snap.plays;
+  const updated: DailyPickerSnapshot = {
+    ...snap,
+    isLocked: false,
+    originalPlays: orig,
+    originalLockedAt: snap.originalLockedAt || snap.lockedAt || snap.timestamp,
+    originalLockedAtFormatted: snap.originalLockedAtFormatted || snap.lockedAtFormatted || formatLockTime(snap.timestamp)
+  };
+  try {
+    saveDailyPickerSnapshot(updated);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('gatekeep_picker_lock_changed', { detail: { sport, date, isLocked: false } }));
+    }
+  } catch { /* ignore */ }
+  return updated;
+}
+
+/**
+ * Restores the official locked snapshot plays (reverting any unlocked/refreshed view).
+ */
+export function restoreOriginalPickerSnapshot(sport: string, date: string): DailyPickerSnapshot | null {
+  const snap = getDailyPickerSnapshot(sport, date);
+  if (!snap) return null;
+  const orig = snap.originalPlays && snap.originalPlays.length > 0 ? snap.originalPlays : snap.plays;
+  const updated: DailyPickerSnapshot = {
+    ...snap,
+    plays: orig,
+    isLocked: true,
+    lockedAt: snap.originalLockedAt || snap.lockedAt,
+    lockedAtFormatted: snap.originalLockedAtFormatted || snap.lockedAtFormatted
+  };
+  try {
+    saveDailyPickerSnapshot(updated);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('gatekeep_picker_lock_changed', { detail: { sport, date, isLocked: true } }));
+    }
+  } catch { /* ignore */ }
+  return updated;
 }
 
 /* ============================================================================
@@ -767,7 +941,7 @@ export function seedPickerHistoryFromCsv(
       plays
     };
 
-    setItem(`${PICKER_PREFIX}${sport}_${date}`, JSON.stringify(snap));
+    saveDailyPickerSnapshot(snap);
     const dates = getStoredDates(sport);
     if (!dates.includes(date)) {
       dates.push(date);
@@ -858,42 +1032,81 @@ export function gradePickerWithCardRows(sport: string, cardRows: CardRow[]): num
     if (!snap) continue;
 
     let modified = false;
-    for (const play of snap.plays) {
-      if (play.result !== null) continue;
+    const gradeList = (list: GradedPickerPlay[], countTotal = true) => {
+      for (const play of list) {
+        if (play.result !== null) continue;
 
-      const pName = normalizePlayerName(play.player);
-      const pMkt = normalizeMarketKey(play.market);
+        const pName = normalizePlayerName(play.player);
+        const pMkt = normalizeMarketKey(play.market);
 
-      const match = cardRows.find(r => {
-        if (r.date !== snap.date) return false;
-        if (normalizePlayerName(r.name) !== pName) return false;
-        return normalizeMarketKey(r.market) === pMkt;
-      });
+        const match = cardRows.find(r => {
+          if (r.date !== snap.date) return false;
+          if (normalizePlayerName(r.name) !== pName) return false;
+          return normalizeMarketKey(r.market) === pMkt;
+        });
 
-      if (match && match.result !== null) {
-        if (match.result === 'VOID' || match.actual === null || match.actual === undefined) {
-          play.result = 'VOID';
-          play.actual = match.actual ?? null;
-        } else {
-          play.actual = match.actual;
-          const playOver = play.side.toUpperCase() === 'OVER';
-          if (play.actual === play.line) {
-            play.result = 'PUSH';
-          } else if (playOver ? play.actual > play.line : play.actual < play.line) {
-            play.result = 'HIT';
+        if (match && match.result !== null) {
+          if (match.result === 'VOID' || match.actual === null || match.actual === undefined) {
+            play.result = 'VOID';
+            play.actual = match.actual ?? null;
           } else {
-            play.result = 'MISS';
+            play.actual = match.actual;
+            const playOver = play.side.toUpperCase() === 'OVER';
+            if (play.actual === play.line) {
+              play.result = 'PUSH';
+            } else if (playOver ? play.actual > play.line : play.actual < play.line) {
+              play.result = 'HIT';
+            } else {
+              play.result = 'MISS';
+            }
           }
+          modified = true;
+          if (countTotal) totalGraded++;
         }
-        modified = true;
-        totalGraded++;
       }
+    };
+
+    gradeList(snap.plays, true);
+    if (snap.originalPlays && snap.originalPlays !== snap.plays) {
+      gradeList(snap.originalPlays, false);
     }
 
     if (modified) {
-      try {
-        setItem(`${PICKER_PREFIX}${sport}_${d}`, JSON.stringify(snap));
-      } catch { /* ignore */ }
+      saveDailyPickerSnapshot(snap);
+    }
+
+    // Grade any saved user snapshots for (sport, d)
+    const userSnaps = listUserPickerSnapshots(sport, d);
+    for (const uSnap of userSnaps) {
+      let uModified = false;
+      for (const leg of uSnap.legs) {
+        if (leg.result !== null && leg.result !== 'PENDING' && leg.result !== 'UNRESOLVED') continue;
+        const pName = normalizePlayerName(leg.player);
+        const pMkt = normalizeMarketKey(leg.market);
+        const match = cardRows.find(r => {
+          if (r.date !== uSnap.slateDate) return false;
+          if (normalizePlayerName(r.name) !== pName) return false;
+          return normalizeMarketKey(r.market) === pMkt;
+        });
+        if (match && match.result !== null) {
+          const outcome: OfficialPlayerOutcome = {
+            actual: match.actual ?? null,
+            dnp: match.result === 'VOID' && (match.actual === null || match.actual === undefined || match.minutes === 0),
+            scratched: match.avail === 'SCRATCHED' || match.avail === 'OUT' || match.avail === 'IR',
+            minutes: match.minutes,
+            isFinal: true
+          };
+          const graded = gradeContractLeg(leg, outcome);
+          leg.result = graded.result;
+          leg.actual = graded.actual;
+          leg.unitProfit = graded.unitProfit;
+          leg.gradeAudit = graded.audit;
+          uModified = true;
+        }
+      }
+      if (uModified) {
+        saveUserPickerSnapshot(uSnap);
+      }
     }
   }
   if (typeof window !== 'undefined' && totalGraded > 0) {
@@ -934,71 +1147,145 @@ export function gradeNbaPickerWithBoxLines(
     );
 
     let modified = false;
-    for (const play of snap.plays) {
-      if (play.result !== null) continue;
+    const gradeNbaList = (list: GradedPickerPlay[], countTotal = true) => {
+      for (const play of list) {
+        if (play.result !== null) continue;
 
-      const pName = normalizePlayerName(play.player);
-      const pMkt = normalizeMarketKey(play.market);
+        const pName = normalizePlayerName(play.player);
+        const pMkt = normalizeMarketKey(play.market);
 
-      const match = dateLines.find(l => {
-        if (l.name && normalizePlayerName(l.name) === pName) return true;
-        if (l.playerId && playerNameMap) {
-          const mappedName = playerNameMap instanceof Map ? playerNameMap.get(l.playerId) : playerNameMap[l.playerId];
-          if (mappedName && normalizePlayerName(mappedName) === pName) return true;
-        }
-        if (l.playerId && (String(play.id).startsWith(String(l.playerId)) || String(play.id).includes(`_${l.playerId}_`) || String(play.id).startsWith(`${l.playerId}:`))) return true;
-        return false;
-      });
+        const match = dateLines.find(l => {
+          if (l.name && normalizePlayerName(l.name) === pName) return true;
+          if (l.playerId && playerNameMap) {
+            const mappedName = playerNameMap instanceof Map ? playerNameMap.get(l.playerId) : playerNameMap[l.playerId];
+            if (mappedName && normalizePlayerName(mappedName) === pName) return true;
+          }
+          if (l.playerId && (String(play.id).startsWith(String(l.playerId)) || String(play.id).includes(`_${l.playerId}_`) || String(play.id).startsWith(`${l.playerId}:`))) return true;
+          return false;
+        });
 
-      if (match) {
-        if (match.dnp || match.minutes === 0) {
+        if (match) {
+          if (match.dnp || match.minutes === 0) {
+            play.result = 'VOID';
+            play.actual = 0;
+            if (countTotal) totalGraded++;
+            modified = true;
+          } else {
+            const statKey =
+              pMkt === 'threes' ? 'tpm' :
+              pMkt === 'rebounds' ? 'reb' :
+              pMkt === 'assists' ? 'ast' :
+              pMkt === 'points' ? 'pts' :
+              pMkt === 'steals' ? 'stl' :
+              pMkt === 'blocks' ? 'blk' : pMkt;
+            const actualMap = (match as any).actual || match;
+            const val = pMkt === 'pra'
+              ? (actualMap.pra !== undefined && Number.isFinite(actualMap.pra)
+                  ? actualMap.pra
+                  : (Number.isFinite(actualMap.pts) && Number.isFinite(actualMap.reb) && Number.isFinite(actualMap.ast)
+                      ? Number(actualMap.pts) + Number(actualMap.reb) + Number(actualMap.ast)
+                      : undefined))
+              : (actualMap[statKey] ?? actualMap[pMkt]);
+            if (val !== undefined && Number.isFinite(val)) {
+              play.actual = val;
+              const playOver = play.side.toUpperCase() === 'OVER';
+              if (val === play.line) {
+                play.result = 'PUSH';
+              } else if (playOver ? val > play.line : val < play.line) {
+                play.result = 'HIT';
+              } else {
+                play.result = 'MISS';
+              }
+              if (countTotal) totalGraded++;
+              modified = true;
+            }
+          }
+        } else if (play.team && finalTeams.has(play.team.toUpperCase().trim())) {
+          // Player's team finished its game on this date and he was omitted from active box lines -> DNP/scratched -> VOID
           play.result = 'VOID';
           play.actual = 0;
-          totalGraded++;
+          if (countTotal) totalGraded++;
           modified = true;
-        } else {
-          const statKey =
-            pMkt === 'threes' ? 'tpm' :
-            pMkt === 'rebounds' ? 'reb' :
-            pMkt === 'assists' ? 'ast' :
-            pMkt === 'points' ? 'pts' :
-            pMkt === 'steals' ? 'stl' :
-            pMkt === 'blocks' ? 'blk' : pMkt;
-          const actualMap = (match as any).actual || match;
-          const val = pMkt === 'pra'
-            ? (actualMap.pra !== undefined && Number.isFinite(actualMap.pra)
-                ? actualMap.pra
-                : (Number.isFinite(actualMap.pts) && Number.isFinite(actualMap.reb) && Number.isFinite(actualMap.ast)
-                    ? Number(actualMap.pts) + Number(actualMap.reb) + Number(actualMap.ast)
-                    : undefined))
-            : (actualMap[statKey] ?? actualMap[pMkt]);
-          if (val !== undefined && Number.isFinite(val)) {
-            play.actual = val;
-            const playOver = play.side.toUpperCase() === 'OVER';
-            if (val === play.line) {
-              play.result = 'PUSH';
-            } else if (playOver ? val > play.line : val < play.line) {
-              play.result = 'HIT';
-            } else {
-              play.result = 'MISS';
-            }
-            totalGraded++;
-            modified = true;
-          }
         }
-      } else if (play.team && finalTeams.has(play.team.toUpperCase().trim())) {
-        // Player's team finished its game on this date and he was omitted from active box lines -> DNP/scratched -> VOID
-        play.result = 'VOID';
-        play.actual = 0;
-        totalGraded++;
-        modified = true;
       }
+    };
+
+    gradeNbaList(snap.plays, true);
+    if (snap.originalPlays && snap.originalPlays !== snap.plays) {
+      gradeNbaList(snap.originalPlays, false);
     }
 
     if (modified) {
-      try {
-        setItem(`${PICKER_PREFIX}nba_${d}`, JSON.stringify(snap));
-      } catch { /* ignore */ }
+      saveDailyPickerSnapshot(snap);
+    }
+
+    // Grade any saved user snapshots for NBA on date d
+    const userSnaps = listUserPickerSnapshots('nba', d);
+    for (const uSnap of userSnaps) {
+      let uModified = false;
+      for (const leg of uSnap.legs) {
+        if (leg.result !== null && leg.result !== 'PENDING' && leg.result !== 'UNRESOLVED') continue;
+        const pName = normalizePlayerName(leg.player);
+        const pMkt = normalizeMarketKey(leg.market);
+        const match = dateLines.find(l => {
+          if (l.name && normalizePlayerName(l.name) === pName) return true;
+          if (l.playerId && playerNameMap) {
+            const mappedName = playerNameMap instanceof Map ? playerNameMap.get(l.playerId) : playerNameMap[l.playerId];
+            if (mappedName && normalizePlayerName(mappedName) === pName) return true;
+          }
+          if (l.playerId && (String(leg.id).startsWith(String(l.playerId)) || String(leg.playerId) === String(l.playerId))) return true;
+          return false;
+        });
+
+        if (match) {
+          if (match.dnp || match.minutes === 0) {
+            const graded = gradeContractLeg(leg, { dnp: true, isFinal: true, minutes: match.minutes });
+            leg.result = graded.result;
+            leg.actual = graded.actual;
+            leg.unitProfit = graded.unitProfit;
+            leg.gradeAudit = graded.audit;
+            uModified = true;
+          } else {
+            const statKey =
+              pMkt === 'threes' ? 'tpm' :
+              pMkt === 'rebounds' ? 'reb' :
+              pMkt === 'assists' ? 'ast' :
+              pMkt === 'points' ? 'pts' :
+              pMkt === 'steals' ? 'stl' :
+              pMkt === 'blocks' ? 'blk' : pMkt;
+            const actualMap = (match as any).actual || match;
+            const val = pMkt === 'pra'
+              ? (actualMap.pra !== undefined && Number.isFinite(actualMap.pra)
+                  ? actualMap.pra
+                  : (Number.isFinite(actualMap.pts) && Number.isFinite(actualMap.reb) && Number.isFinite(actualMap.ast)
+                      ? Number(actualMap.pts) + Number(actualMap.reb) + Number(actualMap.ast)
+                      : undefined))
+              : (actualMap[statKey] ?? actualMap[pMkt]);
+            const outcome: OfficialPlayerOutcome = {
+              actual: val,
+              dnp: false,
+              minutes: match.minutes,
+              isFinal: true
+            };
+            const graded = gradeContractLeg(leg, outcome);
+            leg.result = graded.result;
+            leg.actual = graded.actual;
+            leg.unitProfit = graded.unitProfit;
+            leg.gradeAudit = graded.audit;
+            uModified = true;
+          }
+        } else if (leg.team && finalTeams.has(leg.team.toUpperCase().trim())) {
+          const graded = gradeContractLeg(leg, { dnp: true, isFinal: true });
+          leg.result = graded.result;
+          leg.actual = graded.actual;
+          leg.unitProfit = graded.unitProfit;
+          leg.gradeAudit = graded.audit;
+          uModified = true;
+        }
+      }
+      if (uModified) {
+        saveUserPickerSnapshot(uSnap);
+      }
     }
   }
   if (typeof window !== 'undefined' && totalGraded > 0) {
@@ -1226,8 +1513,8 @@ export function gradeNhlPickerWithRawBoxes(
   let dateSkewGraded = 0;
   let modified = false;
 
-  for (const play of snap.plays) {
-    if (play.result !== null) continue;
+  const gradeNhlPlay = (play: GradedPickerPlay, countStats = true) => {
+    if (play.result !== null) return;
     const pName = normalizePlayerName(play.player);
     const mkt = normalizeMarketKey(play.market);
     const playTeam = normalizeNhlTeam(play.team || '');
@@ -1267,17 +1554,19 @@ export function gradeNhlPickerWithRawBoxes(
       if (gameKnownFinalOrVoid) {
         play.result = 'VOID';
         play.actual = 0;
-        updated++;
-        voidedOnly++;
+        if (countStats) {
+          updated++;
+          voidedOnly++;
+        }
         modified = true;
       }
-      continue;
+      return;
     }
 
     if ((playPair && voidPairKeys.has(playPair)) || voidTeams.has(match.team || playTeam) || match.toiSec === 0) {
       play.result = 'VOID';
       play.actual = 0;
-      voidedOnly++;
+      if (countStats) voidedOnly++;
     } else {
       const val = mkt === 'points' || mkt === 'pts' ? match.pts : match.sog;
       play.actual = val;
@@ -1289,14 +1578,23 @@ export function gradeNhlPickerWithRawBoxes(
       } else {
         play.result = 'MISS';
       }
-      gradedOnly++;
+      if (countStats) gradedOnly++;
       if (match.gameDate && match.gameDate !== targetDate) {
-        dateSkewGraded++;
+        if (countStats) dateSkewGraded++;
         console.info(`[sweep] NHL date-skew grade: snapshot=${targetDate} officialGameDate=${match.gameDate} matchup=${match.pairKey} player="${play.player}" market=${mkt} actual=${val}`);
       }
     }
-    updated++;
+    if (countStats) updated++;
     modified = true;
+  };
+
+  for (const play of snap.plays) {
+    gradeNhlPlay(play, true);
+  }
+  if (snap.originalPlays && snap.originalPlays !== snap.plays) {
+    for (const play of snap.originalPlays) {
+      gradeNhlPlay(play, false);
+    }
   }
 
   if (options?.statsOut) {
@@ -1307,9 +1605,67 @@ export function gradeNhlPickerWithRawBoxes(
   }
 
   if (modified) {
-    try {
-      setItem(`${PICKER_PREFIX}nhl_${targetDate}`, JSON.stringify(snap));
-    } catch { /* ignore */ }
+    saveDailyPickerSnapshot(snap);
+  }
+
+  // Grade any saved user snapshots for NHL on targetDate
+  const userSnaps = listUserPickerSnapshots('nhl', targetDate);
+  for (const uSnap of userSnaps) {
+    let uModified = false;
+    for (const leg of uSnap.legs) {
+      if (leg.result !== null && leg.result !== 'PENDING' && leg.result !== 'UNRESOLVED') continue;
+      const pName = normalizePlayerName(leg.player);
+      const mkt = normalizeMarketKey(leg.market);
+      const playTeam = normalizeNhlTeam(leg.team || '');
+      const playPair = canonicalMatchupKey('nhl', leg.team, leg.opp, leg.matchup);
+      const pidToken = String(leg.id).split(/[:_]/)[0];
+
+      let match: NhlBoxStat | undefined;
+      if (playPair) {
+        match = byPairPlayer.get(`${playPair}|${pName}`) || byPairPlayer.get(`${playPair}|${pidToken}`);
+        if (!match) {
+          const abbr = nhlAbbrevKey(leg.player);
+          if (abbr && playTeam) {
+            const hit = byPairTeamInitialLast.get(`${playPair}|${playTeam}|${abbr}`);
+            if (hit && hit !== 'AMBIGUOUS') match = hit;
+          }
+        }
+      } else {
+        match = finalPlayers.get(pName) || finalPlayers.get(pidToken);
+      }
+
+      if (match) {
+        const isVoid = (playPair && voidPairKeys.has(playPair)) || voidTeams.has(match.team || playTeam) || match.toiSec === 0;
+        const val = mkt === 'points' || mkt === 'pts' ? match.pts : match.sog;
+        const outcome: OfficialPlayerOutcome = {
+          actual: val,
+          dnp: isVoid,
+          minutes: Math.round(match.toiSec / 60),
+          isFinal: true
+        };
+        const graded = gradeContractLeg(leg, outcome);
+        leg.result = graded.result;
+        leg.actual = graded.actual;
+        leg.unitProfit = graded.unitProfit;
+        leg.gradeAudit = graded.audit;
+        uModified = true;
+      } else {
+        const gameKnownFinalOrVoid = playPair
+          ? (finalPairKeys.has(playPair) || voidPairKeys.has(playPair))
+          : (playTeam && (finalTeams.has(playTeam) || voidTeams.has(playTeam)));
+        if (gameKnownFinalOrVoid) {
+          const graded = gradeContractLeg(leg, { dnp: true, isFinal: true });
+          leg.result = graded.result;
+          leg.actual = graded.actual;
+          leg.unitProfit = graded.unitProfit;
+          leg.gradeAudit = graded.audit;
+          uModified = true;
+        }
+      }
+    }
+    if (uModified) {
+      saveUserPickerSnapshot(uSnap);
+    }
   }
   if (typeof window !== 'undefined' && updated > 0) {
     window.dispatchEvent(new CustomEvent('gatekeep_picker_graded', { detail: { sport: 'nhl', count: updated } }));
@@ -1407,9 +1763,7 @@ export function backfillDuplicatePendingPlays(options?: {
         }
       }
       if (modified) {
-        try {
-          setItem(`${PICKER_PREFIX}${sport}_${d}`, JSON.stringify(snap));
-        } catch { /* ignore */ }
+        saveDailyPickerSnapshot(snap);
       }
     }
   }
@@ -1443,12 +1797,12 @@ export function gradeNflPickerWithGradesPayload(
     if (!snap) continue;
 
     let modified = false;
-    for (const play of snap.plays) {
-      if (play.result !== null) continue;
+    const gradeNflPlay = (play: GradedPickerPlay, countStats = true) => {
+      if (play.result !== null) return;
       const playTeam = normalizeNflTeam(play.team || '');
       const hit = payload.actuals?.[normalizePlayerName(play.player)];
       const teamFinal = (playTeam && finals.has(playTeam)) || (hit && finals.has(normalizeNflTeam(hit.team)));
-      if (!teamFinal) continue;
+      if (!teamFinal) return;
 
       if (!hit || !hit.played) {
         play.result = 'VOID';
@@ -1465,14 +1819,58 @@ export function gradeNflPickerWithGradesPayload(
           play.result = 'MISS';
         }
       }
-      totalGraded++;
+      if (countStats) totalGraded++;
       modified = true;
+    };
+
+    for (const play of snap.plays) {
+      gradeNflPlay(play, true);
+    }
+    if (snap.originalPlays && snap.originalPlays !== snap.plays) {
+      for (const play of snap.originalPlays) {
+        gradeNflPlay(play, false);
+      }
     }
 
     if (modified) {
-      try {
-        setItem(`${PICKER_PREFIX}nfl_${d}`, JSON.stringify(snap));
-      } catch { /* ignore */ }
+      saveDailyPickerSnapshot(snap);
+    }
+
+    // Grade any saved user snapshots for NFL on date d
+    const userSnaps = listUserPickerSnapshots('nfl', d);
+    for (const uSnap of userSnaps) {
+      let uModified = false;
+      for (const leg of uSnap.legs) {
+        if (leg.result !== null && leg.result !== 'PENDING' && leg.result !== 'UNRESOLVED') continue;
+        const playTeam = normalizeNflTeam(leg.team || '');
+        const hit = payload.actuals?.[normalizePlayerName(leg.player)];
+        const teamFinal = (playTeam && finals.has(playTeam)) || (hit && finals.has(normalizeNflTeam(hit.team)));
+        if (!teamFinal) continue;
+
+        if (!hit || !hit.played) {
+          const graded = gradeContractLeg(leg, { dnp: true, isFinal: true });
+          leg.result = graded.result;
+          leg.actual = graded.actual;
+          leg.unitProfit = graded.unitProfit;
+          leg.gradeAudit = graded.audit;
+          uModified = true;
+        } else {
+          const outcome: OfficialPlayerOutcome = {
+            actual: hit.actual,
+            dnp: false,
+            isFinal: true
+          };
+          const graded = gradeContractLeg(leg, outcome);
+          leg.result = graded.result;
+          leg.actual = graded.actual;
+          leg.unitProfit = graded.unitProfit;
+          leg.gradeAudit = graded.audit;
+          uModified = true;
+        }
+      }
+      if (uModified) {
+        saveUserPickerSnapshot(uSnap);
+      }
     }
   }
 
@@ -1531,7 +1929,8 @@ export function countPendingPickerPlays(sport?: string, maxDate?: string): numbe
       if (maxDate && d > maxDate) continue;
       const snap = getDailyPickerSnapshot(s, d);
       if (!snap) continue;
-      for (const p of snap.plays) {
+      const playsToCount = (snap.originalPlays && snap.originalPlays.length > 0) ? snap.originalPlays : snap.plays;
+      for (const p of playsToCount) {
         if (p.result === null) pending++;
       }
     }
@@ -1887,7 +2286,8 @@ export function getPickerPerformance(
     if (!snap) continue;
     if (snap.safeThreshold) defaultSafeThresh = snap.safeThreshold;
 
-    for (const rawP of snap.plays) {
+    const playsToScan = (snap.originalPlays && snap.originalPlays.length > 0) ? snap.originalPlays : snap.plays;
+    for (const rawP of playsToScan) {
       const p = ensureExclusivePlay(rawP);
       if (normFilterMkt !== 'all' && normalizeMarketKey(p.market) !== normFilterMkt) continue;
 
@@ -1923,10 +2323,18 @@ export function getPickerPerformance(
 export interface InspectedPickerPlay extends GradedPickerPlay {
   sport: string;
   date: string;
+  conflictFlag?: boolean;
+  conflictReason?: string;
+  unitProfit?: number | null;
+  breakEvenProb?: number | null;
+  edgeBreakEven?: number | null;
+  snapshotId?: string;
+  sourceType?: 'user_snapshot' | 'daily_card';
 }
 
 /**
  * Loads all plays across stored picker snapshots for interactive inspection and auditing.
+ * Flags any decided row inconsistent with its recorded actual, side and line (e.g. Mavrik Bourque).
  */
 export function getPickerPlaysForInspection(
   sport: string, // 'nba' | 'nhl' | 'nfl' | 'mlb' | 'all'
@@ -1935,8 +2343,74 @@ export function getPickerPlaysForInspection(
   filterBucket: 'all' | 'edge' | 'safe' | 'avoid' = 'all',
   filterResult: 'all' | 'HIT' | 'MISS' | 'PUSH' | 'VOID' | 'PENDING' = 'all',
   filterMarket: string = 'all',
-  potdOnly: boolean = false
+  potdOnly: boolean = false,
+  targetSnapshotId?: string
 ): InspectedPickerPlay[] {
+  // If a specific saved snapshot ID is requested, load legs directly from that snapshot
+  if (targetSnapshotId) {
+    const snap = getUserPickerSnapshot(targetSnapshotId);
+    if (snap) {
+      const out: InspectedPickerPlay[] = [];
+      const normFilterMkt = filterMarket !== 'all' ? normalizeMarketKey(filterMarket) : 'all';
+      for (const leg of snap.legs) {
+        if (potdOnly && !leg.isPotd) continue;
+        if (normFilterMkt !== 'all' && normalizeMarketKey(leg.market) !== normFilterMkt) continue;
+        if (filterBucket === 'edge' && snap.bucket !== 'edge') continue;
+        if (filterBucket === 'safe' && snap.bucket !== 'safe') continue;
+
+        if (filterResult === 'HIT' && leg.result !== 'HIT') continue;
+        if (filterResult === 'MISS' && leg.result !== 'MISS') continue;
+        if (filterResult === 'PUSH' && leg.result !== 'PUSH') continue;
+        if (filterResult === 'VOID' && leg.result !== 'VOID') continue;
+        if (filterResult === 'PENDING' && leg.result !== null && leg.result !== 'PENDING') continue;
+
+        const conflict = auditGradeConflict({
+          player: leg.player,
+          market: leg.market,
+          side: leg.side,
+          line: leg.line,
+          actual: leg.actual,
+          result: leg.result
+        });
+
+        out.push({
+          id: leg.id,
+          player: leg.player,
+          team: leg.team,
+          opp: leg.opp,
+          market: leg.market,
+          marketLabel: leg.marketLabel,
+          side: leg.side,
+          line: leg.line,
+          odds: leg.odds,
+          prob: leg.modelProb,
+          edge: leg.edge,
+          modelMu: leg.modelMu ?? undefined,
+          isEdge: snap.bucket === 'edge',
+          isSafe: snap.bucket === 'safe',
+          isAvoid: snap.bucket === 'avoid',
+          isPotd: Boolean(leg.isPotd),
+          matchup: leg.matchup,
+          result: leg.result as any,
+          actual: leg.actual,
+          form: leg.form,
+          unit: leg.unit,
+          ev: leg.ev,
+          sport: snap.sport,
+          date: snap.slateDate,
+          conflictFlag: conflict.hasConflict,
+          conflictReason: conflict.reason,
+          unitProfit: leg.unitProfit,
+          breakEvenProb: leg.breakEvenProb,
+          edgeBreakEven: leg.edgeBreakEven,
+          snapshotId: snap.snapshotId,
+          sourceType: 'user_snapshot'
+        });
+      }
+      return out;
+    }
+  }
+
   const sportsToScan = sport === 'all' ? ['nba', 'nhl', 'nfl', 'mlb'] : [sport];
   const out: InspectedPickerPlay[] = [];
   const normFilterMkt = filterMarket !== 'all' ? normalizeMarketKey(filterMarket) : 'all';
@@ -1949,7 +2423,8 @@ export function getPickerPlaysForInspection(
       const snap = getDailyPickerSnapshot(sp, d);
       if (!snap) continue;
 
-      for (const rawP of snap.plays) {
+      const playsToScan = (snap.originalPlays && snap.originalPlays.length > 0) ? snap.originalPlays : snap.plays;
+      for (const rawP of playsToScan) {
         const p = ensureExclusivePlay(rawP);
         if (potdOnly && !p.isPotd) continue;
         if (normFilterMkt !== 'all' && normalizeMarketKey(p.market) !== normFilterMkt) continue;
@@ -1964,10 +2439,26 @@ export function getPickerPlaysForInspection(
         if (filterResult === 'VOID' && p.result !== 'VOID') continue;
         if (filterResult === 'PENDING' && p.result !== null) continue;
 
+        const conflict = auditGradeConflict({
+          player: p.player,
+          market: p.market,
+          side: p.side,
+          line: p.line,
+          actual: p.actual,
+          result: p.result
+        });
+        const pricing = calculateContractPricing(p.prob, p.odds);
+
         out.push({
           ...p,
           sport: sp,
-          date: d
+          date: d,
+          conflictFlag: conflict.hasConflict,
+          conflictReason: conflict.reason,
+          unitProfit: p.result === 'HIT' ? (pricing.decimalPrice ? pricing.decimalPrice - 1 : 0.909) : p.result === 'MISS' ? -1.0 : (p.result === 'PUSH' || p.result === 'VOID') ? 0.0 : null,
+          breakEvenProb: pricing.breakEvenProb,
+          edgeBreakEven: pricing.edgeBreakEven,
+          sourceType: 'daily_card'
         });
       }
     }

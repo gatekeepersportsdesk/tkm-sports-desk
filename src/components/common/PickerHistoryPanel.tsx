@@ -14,6 +14,7 @@ import {
   LastSweepMeta,
   InspectedPickerPlay
 } from '../../lib/picker_grading';
+import { listUserPickerSnapshots, type SavedPickerSnapshot } from '../../lib/picker_contracts';
 import { fmtAmerican } from '../../lib/odds';
 import { getTodayIsoDate } from '../../lib/dates';
 
@@ -29,6 +30,7 @@ export const PickerHistoryPanel: React.FC<Props> = ({ sport, sportLabel }) => {
   const [resultFilter, setResultFilter] = useState<'all' | 'HIT' | 'MISS' | 'PUSH' | 'VOID' | 'PENDING'>('all');
   const [potdOnly, setPotdOnly] = useState<boolean>(false);
   const [viewMode, setViewMode] = useState<'plays' | 'gbg'>('plays');
+  const [selectedSnapshotId, setSelectedSnapshotId] = useState<string>('all');
   const [refreshNonce, setRefreshNonce] = useState<number>(0);
   const [sweepBusy, setSweepBusy] = useState<boolean>(false);
   const [lastSweep, setLastSweep] = useState<LastSweepMeta | null>(() => getLastSweepMeta());
@@ -68,9 +70,13 @@ export const PickerHistoryPanel: React.FC<Props> = ({ sport, sportLabel }) => {
     return getPickerPerformance(sport, scope, todayIso, marketFilter);
   }, [sport, scope, todayIso, marketFilter, refreshNonce]);
 
+  const userSnapshots = useMemo(() => listUserPickerSnapshots(sport), [sport, refreshNonce]);
+
   const plays = useMemo(() => {
-    return getPickerPlaysForInspection(sport, scope, todayIso, bucketFilter, resultFilter, marketFilter, potdOnly);
-  }, [sport, scope, todayIso, bucketFilter, resultFilter, marketFilter, potdOnly, refreshNonce]);
+    return getPickerPlaysForInspection(sport, scope, todayIso, bucketFilter, resultFilter, marketFilter, potdOnly, selectedSnapshotId === 'all' ? undefined : selectedSnapshotId);
+  }, [sport, scope, todayIso, bucketFilter, resultFilter, marketFilter, potdOnly, selectedSnapshotId, refreshNonce]);
+
+  const conflicts = useMemo(() => plays.filter(p => p.conflictFlag), [plays]);
 
   const rollups = useMemo(() => {
     return getSeededGameByGameRollups(sport);
@@ -205,6 +211,18 @@ export const PickerHistoryPanel: React.FC<Props> = ({ sport, sportLabel }) => {
         </div>
       )}
 
+      {/* Contract Conflict Warning Banner */}
+      {conflicts.length > 0 && (
+        <div className="p-3 rounded-xl bg-amber-950/80 border border-amber-500/80 text-amber-200 text-xs flex items-center justify-between font-mono animate-fadeIn">
+          <div className="flex items-center gap-2 flex-wrap">
+            <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
+            <span>
+              <strong>⚠️ Contract Outcome Conflict ({conflicts.length} play{conflicts.length === 1 ? '' : 's'}):</strong> Box score actual contradicts recorded result (e.g. Bourque UNDER 0.5 with actual 0 recorded as LOST). Flagged for review; not silently rewritten.
+            </span>
+          </div>
+        </div>
+      )}
+
       {/* Exclusive Bucket + POTD KPI Row */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
         <div
@@ -316,6 +334,20 @@ export const PickerHistoryPanel: React.FC<Props> = ({ sport, sportLabel }) => {
 
         {viewMode === 'plays' && (
           <div className="flex items-center gap-2 flex-wrap">
+            {userSnapshots.length > 0 && (
+              <select
+                value={selectedSnapshotId}
+                onChange={e => setSelectedSnapshotId(e.target.value)}
+                className="bg-[#182232] text-cyan-300 font-mono text-[11px] border border-[#222d3e] rounded-lg px-2 py-1 outline-none cursor-pointer"
+              >
+                <option value="all">Daily Cards & Snapshots (All)</option>
+                {userSnapshots.map(s => (
+                  <option key={s.snapshotId} value={s.snapshotId}>
+                    {s.slateDate} {s.bucket.toUpperCase()}{s.view === 'focused' ? ' Focused' : ''} ({s.lockTimeFormatted || s.snapshotId.slice(-6)})
+                  </option>
+                ))}
+              </select>
+            )}
             <select
               value={bucketFilter}
               onChange={e => setBucketFilter(e.target.value as any)}
@@ -408,6 +440,14 @@ export const PickerHistoryPanel: React.FC<Props> = ({ sport, sportLabel }) => {
                       Lock {p.formL5Pct != null ? `L5 ${Math.round(p.formL5Pct)}%` : 'L5 —'} / {p.formL10Pct != null ? `L10 ${Math.round(p.formL10Pct)}%` : 'L10 —'}
                     </span>
                   )}
+                  {p.conflictFlag && (
+                    <span
+                      className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-amber-950 text-amber-300 border border-amber-500 inline-flex items-center gap-1"
+                      title={p.conflictReason}
+                    >
+                      <AlertCircle className="w-3 h-3 text-amber-400" /> Conflict Flagged
+                    </span>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-2.5 shrink-0 flex-wrap justify-end">
@@ -416,9 +456,24 @@ export const PickerHistoryPanel: React.FC<Props> = ({ sport, sportLabel }) => {
                   </span>
                   <span className="text-white font-bold min-w-[40px] text-right">{p.odds != null ? fmtAmerican(p.odds) : '—'}</span>
                   <span className="text-[#8b97ac] min-w-[42px] text-right">{(p.prob * 100).toFixed(1)}%</span>
+                  {p.breakEvenProb != null && (
+                    <span className="text-[#8b97ac] min-w-[42px] text-right text-[10px]" title="Break-even probability (1/d)">
+                      BE {(p.breakEvenProb * 100).toFixed(1)}%
+                    </span>
+                  )}
                   <span className={`min-w-[50px] text-right ${p.edge >= 0 ? 'text-emerald-400' : 'text-[#8b97ac]'}`}>
                     {p.edge >= 0 ? `+${p.edge.toFixed(1)}pp` : `${p.edge.toFixed(1)}pp`}
                   </span>
+                  {p.unitProfit != null && (
+                    <span
+                      className={`min-w-[44px] text-right font-mono text-[10.5px] font-bold ${
+                        p.unitProfit > 0 ? 'text-emerald-400' : p.unitProfit < 0 ? 'text-rose-400' : 'text-slate-400'
+                      }`}
+                      title="Unit profit per 1u risked (+d-1 on HIT, -1.0 on MISS, 0.0 on PUSH/VOID)"
+                    >
+                      {p.unitProfit >= 0 ? `+${p.unitProfit.toFixed(2)}u` : `${p.unitProfit.toFixed(2)}u`}
+                    </span>
+                  )}
                   <div className="min-w-[110px] text-right">
                     {p.result === 'HIT' && (
                       <span className="px-2 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-500 font-bold text-[10px] inline-flex items-center gap-1">
